@@ -494,9 +494,6 @@ void PAGBuilder::handleExtCall(const CallBase* cs, const Function* callee)
                     !SVFUtil::isa<Constant>(oldPtr))
                 addComplexConsForExt(const_cast<CallBase*>(cs), oldPtr,
                                      nullptr);
-            // The old block may also be returned in place.
-            if (oldPtr && oldPtr->getType()->isPointerTy())
-                addCopyEdge(getValueNode(oldPtr), val, CopyStmt::COPYVAL);
         }
     }
     else if (isHeapAllocExtCallViaArg(callICFGNode))
