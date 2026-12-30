@@ -46,9 +46,7 @@
 #include "Graphs/CallGraph.h"
 #include "Util/CallGraphBuilder.h"
 
-#if LLVM_VERSION_MAJOR > 16
 #include <llvm/Passes/PassBuilder.h>
-#endif
 
 using namespace std;
 using namespace SVF;
@@ -86,7 +84,7 @@ LLVMModuleSet* LLVMModuleSet::llvmModuleSet = nullptr;
 bool LLVMModuleSet::preProcessed = false;
 
 LLVMModuleSet::LLVMModuleSet()
-    : svfir(PAG::getPAG()), typeInference(new ObjTypeInference())
+    : pag(PAG::getPAG()), typeInference(new ObjTypeInference())
 {
 }
 
@@ -163,11 +161,11 @@ void LLVMModuleSet::loadBorrowedModule(Module& mod)
 void LLVMModuleSet::buildSymbolTable() const
 {
     double startSymInfoTime = SVFStat::getClk(true);
-    if (!SVFIR::pagReadFromTXT())
+    if (!PAG::pagReadFromTXT())
     {
         /// building symbol table
         DBOUT(DGENERAL, SVFUtil::outs() << SVFUtil::pasMsg("Building Symbol table ...\n"));
-        SymbolTableBuilder builder(svfir);
+        SymbolTableBuilder builder(pag);
         builder.buildMemModel();
     }
     double endSymInfoTime = SVFStat::getClk(true);
@@ -177,6 +175,12 @@ void LLVMModuleSet::buildSymbolTable() const
 
 void LLVMModuleSet::build()
 {
+    if (!empty())
+    {
+        targetABI = LLVMUtil::detectTargetABI(
+                        LLVMUtil::getTargetTriple(getMainLLVMModule()));
+    }
+
     if(preProcessed==false)
         prePassSchedule();
 
@@ -235,9 +239,6 @@ void LLVMModuleSet::createSVFDataStructure()
             {
                 if (LLVMUtil::basicBlockHasRetInst(bb))
                 {
-                    assert((LLVMUtil::functionDoesNotRet(func) ||
-                            SVFUtil::isa<ReturnInst>(bb->back())) &&
-                           "last inst must be return inst");
                     setFunExitBB(func, bb);
                 }
             }
@@ -246,9 +247,6 @@ void LLVMModuleSet::createSVFDataStructure()
         // This ensures that each function that has definition must have an exit BB
         if (func->size() != 0 && !getFunExitBB(func))
         {
-            assert((LLVMUtil::functionDoesNotRet(func) ||
-                    SVFUtil::isa<ReturnInst>(&func->back().back())) &&
-                   "last inst must be return inst");
             setFunExitBB(func, &func->back());
         }
     }
@@ -284,9 +282,6 @@ void LLVMModuleSet::prePassSchedule()
             Function &fun = *F;
             if (fun.isDeclaration())
                 continue;
-#if LLVM_VERSION_MAJOR <= 16
-            p2->runOnFunction(fun);
-#else
             llvm::PassBuilder PB;
             llvm::LoopAnalysisManager LAM;
             llvm::FunctionAnalysisManager FAM;
@@ -300,7 +295,6 @@ void LLVMModuleSet::prePassSchedule()
             llvm::FunctionPassManager FPM;
             FPM.addPass(llvm::UnifyFunctionExitNodesPass());
             FPM.run(fun, FAM);
-#endif
         }
     }
 }
@@ -329,7 +323,7 @@ void LLVMModuleSet::preProcessBCs(std::vector<std::string> &moduleNameVec)
 void LLVMModuleSet::loadOwnedModules(const std::vector<std::string> &moduleNameVec)
 {
 
-    // We read SVFIR from LLVM IR
+    // We read PAG from LLVM IR
     if(Options::Graphtxt().empty())
     {
         if(moduleNameVec.empty())
@@ -339,10 +333,10 @@ void LLVMModuleSet::loadOwnedModules(const std::vector<std::string> &moduleNameV
         }
         //assert(!moduleNameVec.empty() && "no LLVM bc file is found!");
     }
-    // We read SVFIR from a user-defined txt instead of parsing SVFIR from LLVM IR
+    // We read PAG from a user-defined txt instead of parsing PAG from LLVM IR
     else
     {
-        SVFIR::setPagFromTXT(Options::Graphtxt());
+        PAG::setPagFromTXT(Options::Graphtxt());
     }
     //
     // LLVMContext objects separate global LLVM settings (from which e.g. types are
@@ -586,20 +580,12 @@ void LLVMModuleSet::addSVFMain()
         Type* ptr = PointerType::getUnqual(M.getContext());
         Type* i32 = IntegerType::getInt32Ty(M.getContext());
         // define void @svf.main(i32, i8**, i8**)
-#if (LLVM_VERSION_MAJOR >= 9)
         FunctionCallee svfmainFn = M.getOrInsertFunction(
                                        SVF_MAIN_FUNC_NAME,
                                        Type::getVoidTy(M.getContext()),
                                        i32,ptr,ptr
                                    );
         Function* svfmain = SVFUtil::dyn_cast<Function>(svfmainFn.getCallee());
-#else
-        Function* svfmain = SVFUtil::dyn_cast<Function>(M.getOrInsertFunction(
-                                SVF_MAIN_FUNC_NAME,
-                                Type::getVoidTy(M.getContext()),
-                                i32,i8ptr2,i8ptr2
-                            ));
-#endif
         svfmain->setCallingConv(llvm::CallingConv::C);
         BasicBlock* block = BasicBlock::Create(M.getContext(), "entry", svfmain);
         IRBuilder Builder(block);
@@ -1077,13 +1063,7 @@ void LLVMModuleSet::dumpModulesToFile(const std::string& suffix)
 
         std::error_code EC;
         raw_fd_ostream OS(OutputFilename.c_str(), EC, llvm::sys::fs::OF_None);
-
-#if (LLVM_VERSION_MAJOR >= 7)
         WriteBitcodeToFile(mod, OS);
-#else
-        WriteBitcodeToFile(&mod, OS);
-#endif
-
         OS.flush();
     }
 }
@@ -1091,9 +1071,15 @@ void LLVMModuleSet::dumpModulesToFile(const std::string& suffix)
 NodeID LLVMModuleSet::getValueNode(const Value *llvm_value)
 {
     if (SVFUtil::isa<ConstantPointerNull>(llvm_value))
-        return svfir->nullPtrSymID();
+        return pag->nullPtrSymID();
     else if (SVFUtil::isa<UndefValue>(llvm_value))
-        return svfir->blkPtrSymID();
+    {
+        // For phi ptr [ @x, ... ], [ undef, ... ], keep @x without adding
+        // a black-hole target. Integer and aggregate undef keep their model.
+        if (Options::UndefAsNull() && llvm_value->getType()->isPointerTy())
+            return pag->nullPtrSymID();
+        return pag->blkPtrSymID();
+    }
     else
     {
         ValueToIDMapTy::const_iterator iter = valSymMap.find(llvm_value);
@@ -1289,10 +1275,10 @@ StInfo* LLVMModuleSet::collectTypeInfo(const Type* T)
     {
         u32_t nf;
         stInfo = collectStructInfo(sty, nf);
-        if (nf > svfir->maxStSize)
+        if (nf > pag->maxStSize)
         {
-            svfir->maxStruct = getSVFType(sty);
-            svfir->maxStSize = nf;
+            pag->maxStruct = getSVFType(sty);
+            pag->maxStSize = nf;
         }
     }
     else
@@ -1300,7 +1286,7 @@ StInfo* LLVMModuleSet::collectTypeInfo(const Type* T)
         stInfo = collectSimpleTypeInfo(T);
     }
     Type2TypeInfo.emplace(T, stInfo);
-    svfir->addStInfo(stInfo);
+    pag->addStInfo(stInfo);
     return stInfo;
 }
 
@@ -1328,10 +1314,9 @@ SVFType* LLVMModuleSet::addSVFTypeInfo(const Type* T)
     }
     else if (const IntegerType* intT = SVFUtil::dyn_cast<IntegerType>(T))
     {
-        auto svfIntT = new SVFIntegerType(id, byteSize);
         unsigned signWidth = intT->getBitWidth();
         assert(signWidth < INT16_MAX && "Integer width too big");
-        svfIntT->setSignAndWidth(intT->getSignBit() ? -signWidth : signWidth);
+        auto svfIntT = new SVFIntegerType(id, byteSize);
         svftype = svfIntT;
     }
     else if (const FunctionType* ft = SVFUtil::dyn_cast<FunctionType>(T))
@@ -1372,7 +1357,7 @@ SVFType* LLVMModuleSet::addSVFTypeInfo(const Type* T)
         svftype = ot;
     }
 
-    svfir->addTypeInfo(svftype);
+    pag->addTypeInfo(svftype);
     LLVMType2SVFType[T] = svftype;
 
     return svftype;
@@ -1604,6 +1589,17 @@ s32_t LLVMModuleSet::get_alloc_arg_pos(const Function* F)
 bool LLVMModuleSet::is_realloc(const Function* F)
 {
     return F && hasExtFuncAnnotation(F, "REALLOC_HEAP_RET");
+}
+
+// Get the position of the argument whose block (F) reallocates, given by an
+// annotation like "ReallocPtr:Arg0", or -1 if (F) has no such annotation
+s32_t LLVMModuleSet::get_realloc_ptr_pos(const Function* F)
+{
+    const std::string prefix = "ReallocPtr:Arg";
+    std::string reallocPtr = getExtFuncAnnotation(F, prefix);
+    if (reallocPtr.empty())
+        return -1;
+    return std::stoi(reallocPtr.substr(prefix.size()));
 }
 
 

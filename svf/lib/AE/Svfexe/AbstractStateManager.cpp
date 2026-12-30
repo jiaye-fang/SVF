@@ -31,7 +31,7 @@
 
 #include "AE/Svfexe/AbstractInterpretation.h"
 #include "AE/Svfexe/SparseAbstractInterpretation.h"
-#include "SVFIR/SVFIR.h"
+#include "Graphs/PAG.h"
 #include "Util/Options.h"
 
 using namespace SVF;
@@ -234,13 +234,19 @@ IntervalValue AbstractInterpretation::getGepElementIndex(const GepStmt* gep)
             if (Options::ModelArrays())
             {
                 const std::vector<u32_t>& so = PAG::getPAG()->getTypeInfo(type)->getFlattenedElemIdxVec();
-                if (so.empty() || idxUb >= (APOffset)so.size() || idxLb < 0)
-                    idxLb = idxUb = 0;
-                else
-                {
-                    idxLb = PAG::getPAG()->getFlattenedElemIdx(type, idxLb);
-                    idxUb = PAG::getPAG()->getFlattenedElemIdx(type, idxUb);
-                }
+                // Return the range of fields this array access may touch.
+                // First keep only the indices that fall inside the array.
+                // For example, for int a[4] (valid indices [0, 3]) and access a[i]:
+                //   i = ⊤      -> [0, 3]   (a load joins a[0]..a[3])
+                //   i = [1, 4] -> [1, 3]
+                // If no index falls inside the array, conservatively return ⊤:
+                //   i = [5, 6] -> ⊤
+                idxLb = std::max<s64_t>(idxLb, 0);
+                idxUb = std::min(idxUb, static_cast<s64_t>(so.size()) - 1);
+                if (idxLb > idxUb)
+                    return IntervalValue::top();
+                idxLb = PAG::getPAG()->getFlattenedElemIdx(type, idxLb);
+                idxUb = PAG::getPAG()->getFlattenedElemIdx(type, idxUb);
             }
             else
                 idxLb = idxUb = 0;
@@ -313,15 +319,21 @@ IntervalValue AbstractInterpretation::getGepByteOffset(const GepStmt* gep)
     return res;
 }
 
-AddressValue AbstractInterpretation::getGepObjAddrs(const ValVar* pointer, IntervalValue offset)
+AddressValue AbstractInterpretation::getGepObjAddrs(const ICFGNode* node,
+        const ValVar* pointer, IntervalValue offset)
 {
-    const ICFGNode* node = pointer->getICFGNode();
+    // Read and update the state at the node being analysed, not at the
+    // pointer's definition: in sparse mode the definition may have no state.
     AddressValue gepAddrs;
     AbstractState& as = getAbsState(node);
-    APOffset lb = offset.lb().getIntNumeral() < Options::MaxFieldLimit() ? offset.lb().getIntNumeral()
-                  : Options::MaxFieldLimit();
-    APOffset ub = offset.ub().getIntNumeral() < Options::MaxFieldLimit() ? offset.ub().getIntNumeral()
-                  : Options::MaxFieldLimit();
+    // Decide which fields the access may touch, counted from the field the
+    // pointer points to. If the offset is unknown (⊤), conservatively cover
+    // every field up to fieldLimit, the most fields SVF models per object.
+    // Otherwise use the offset range, capped at fieldLimit.
+    const bool unknownOffset = offset.isTop();
+    const APOffset fieldLimit = Options::MaxFieldLimit();
+    APOffset lb = unknownOffset ? 0 : std::min(offset.lb().getIntNumeral(), fieldLimit);
+    APOffset ub = unknownOffset ? fieldLimit : std::min(offset.ub().getIntNumeral(), fieldLimit);
     for (APOffset i = lb; i <= ub; i++)
     {
         const AbstractValue& addrs = getAbsValue(pointer, node);
@@ -331,8 +343,8 @@ AddressValue AbstractInterpretation::getGepObjAddrs(const ValVar* pointer, Inter
             if (AbstractState::isNullOrBlackHoleAddr(addr))
                 continue;
             s64_t baseObj = as.getIDFromAddr(addr);
-            assert(SVFUtil::isa<ObjVar>(svfir->getSVFVar(baseObj)) && "Fail to get the base object address!");
-            NodeID gepObj = svfir->getGepObjVar(baseObj, i);
+            assert(SVFUtil::isa<ObjVar>(pag->getSVFVar(baseObj)) && "Fail to get the base object address!");
+            NodeID gepObj = pag->getGepObjVar(baseObj, i);
             as[gepObj] = AddressValue(AbstractState::getVirtualMemAddress(gepObj));
             gepAddrs.insert(AbstractState::getVirtualMemAddress(gepObj));
         }
@@ -351,21 +363,63 @@ AbstractValue AbstractInterpretation::loadValue(const ValVar* pointer, const ICF
         if (AbstractState::isNullOrBlackHoleAddr(addr))
             continue;
         res.join_with(
-            getAbsValue(svfir->getSVFVar(as.getIDFromAddr(addr)), node));
+            getAbsValue(pag->getSVFVar(as.getIDFromAddr(addr)), node));
     }
     return res;
+}
+
+bool AbstractInterpretation::isStrongUpdate(
+    const AddressValue& targets,
+    const AbstractState& state) const
+{
+    if (targets.size() != 1)
+        return false;
+
+    const NodeID obj = state.getIDFromAddr(*targets.begin());
+    if (pag->isNullOrBlkObj(obj))
+        return false;
+
+    const BaseObjVar* base = pag->getBaseObject(obj);
+    const auto* pta = preAnalysis->getPointerAnalysis();
+
+    if (pta->isHeapMemObj(obj) ||
+            base->isFieldInsensitive() ||
+            pta->isLocalVarInRecursiveFun(obj))
+        return false;
+
+    // Array bases are summaries; individual GEP objects may be
+    // strongly updated only when their offsets are precise.
+    if (pta->isArrayMemObj(obj) && !pag->isGepObjVar(obj))
+        return false;
+
+    // Reject objects whose fields may be merged by the field limit.
+    const auto* typeInfo = base->getType()->getTypeInfo();
+    return typeInfo->getNumOfFlattenElements() <=
+           base->getMaxFieldOffsetLimit();
 }
 
 void AbstractInterpretation::storeValue(const ValVar* pointer, const AbstractValue& val, const ICFGNode* node)
 {
     const AbstractValue& ptrVal = getAbsValue(pointer, node);
     AbstractState& as = getAbsState(node);
+    const bool strongUpdate = isStrongUpdate(ptrVal.getAddrs(), as);
     for (auto addr : ptrVal.getAddrs())
     {
         // Null and black-hole addresses have no backing object.
         if (AbstractState::isNullOrBlackHoleAddr(addr))
             continue;
-        updateAbsValue(svfir->getSVFVar(as.getIDFromAddr(addr)), val, node);
+        const ObjVar* target =
+            SVFUtil::cast<ObjVar>(pag->getSVFVar(as.getIDFromAddr(addr)));
+        if (strongUpdate)
+        {
+            updateAbsValue(target, val, node);
+        }
+        else
+        {
+            AbstractValue joined = getAbsValue(target, node);
+            joined.join_with(val);
+            updateAbsValue(target, joined, node);
+        }
     }
 }
 
@@ -379,35 +433,41 @@ const SVFType* AbstractInterpretation::getPointeeElement(const ObjVar* var, cons
         NodeID objId = getAbsState(node).getIDFromAddr(addr);
         if (objId == 0)
             continue;
-        return svfir->getBaseObject(objId)->getType();
+        return pag->getBaseObject(objId)->getType();
     }
     return nullptr;
 }
 
-u32_t AbstractInterpretation::getAllocaInstByteSize(const AddrStmt* addr)
+AbstractInterpretation::AllocationSizeBounds
+AbstractInterpretation::getAllocaInstByteSize(const AddrStmt* addr)
 {
     const ICFGNode* node = addr->getICFGNode();
     if (const ObjVar* objvar = SVFUtil::dyn_cast<ObjVar>(addr->getRHSVar()))
     {
-        if (svfir->getBaseObject(objvar->getId())->isConstantByteSize())
+        if (pag->getBaseObject(objvar->getId())->isConstantByteSize())
         {
-            return svfir->getBaseObject(objvar->getId())->getByteSizeOfObj();
+            const u32_t size = pag->getBaseObject(objvar->getId())->getByteSizeOfObj();
+            return {size, size};
         }
         else
         {
             const std::vector<SVFVar*>& sizes = addr->getArrSize();
             u32_t elementSize = 1;
-            u64_t res = elementSize;
+            u64_t upper = elementSize;
+            u64_t lower = sizes.empty() ? 0 : elementSize;
             for (const SVFVar* value : sizes)
             {
                 const AbstractValue& sizeVal = getAbsValue(value, node);
                 IntervalValue itv = sizeVal.getInterval();
                 if (itv.isBottom())
-                    itv = IntervalValue(Options::MaxFieldLimit());
-                res = res * itv.ub().getIntNumeral() > Options::MaxFieldLimit()
-                      ? Options::MaxFieldLimit() : res * itv.ub().getIntNumeral();
+                    itv = IntervalValue(0u, Options::MaxFieldLimit());
+                const s64_t lb = std::max<s64_t>(0, itv.lb().getIntNumeral());
+                lower = lower * lb > Options::MaxFieldLimit()
+                        ? Options::MaxFieldLimit() : lower * lb;
+                upper = upper * itv.ub().getIntNumeral() > Options::MaxFieldLimit()
+                        ? Options::MaxFieldLimit() : upper * itv.ub().getIntNumeral();
             }
-            return (u32_t)res;
+            return {static_cast<u32_t>(std::min(lower, upper)), static_cast<u32_t>(upper)};
         }
     }
     assert(false && "Addr rhs value is not ObjVar");

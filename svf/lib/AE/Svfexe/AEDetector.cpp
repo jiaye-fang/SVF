@@ -53,7 +53,7 @@ void BufOverflowDetector::detect(const ICFGNode* node)
         {
             if (const GepStmt* gep = SVFUtil::dyn_cast<GepStmt>(stmt))
             {
-                SVFIR* svfir = PAG::getPAG();
+                PAG* pag = PAG::getPAG();
 
                 // Update the GEP object offset from its base
                 const AbstractValue& lhsVal = ae.getAbsValue(gep->getLHSVar(), node);
@@ -62,24 +62,41 @@ void BufOverflowDetector::detect(const ICFGNode* node)
                                            ae.getGepByteOffset(gep));
 
                 const AddressValue& objAddrs = rhsVal.getAddrs();
+                bool hasUnknownSizeTarget = false;
                 for (const auto& addr : objAddrs)
                 {
-                    NodeID objId = ae.getAbsState(node).getIDFromAddr(addr);
-                    u32_t size = 0;
-                    // like `int arr[10]` which has constant size before runtime
-                    if (svfir->getBaseObject(objId)->isConstantByteSize())
+                    // Null/black-hole objects have neither an allocation size nor
+                    // a defining ICFG node that can be inspected below.
+                    const NodeID objId = ae.getAbsState(node).getIDFromAddr(addr);
+                    if (pag->isNullOrBlkObj(objId))
                     {
-                        size = svfir->getBaseObject(objId)->getByteSizeOfObj();
+                        hasUnknownSizeTarget = true;
+                        continue;
+                    }
+                    u32_t size = 0;
+                    u32_t lower = 0;
+                    // like `int arr[10]` which has constant size before runtime
+                    if (pag->getBaseObject(objId)->isConstantByteSize())
+                    {
+                        size = pag->getBaseObject(objId)->getByteSizeOfObj();
+                        lower = size;
                     }
                     else
                     {
                         // like `int len = ***; int arr[len]`, whose size can only be known in runtime
-                        const ICFGNode* addrNode = svfir->getBaseObject(objId)->getICFGNode();
+                        const ICFGNode* addrNode = pag->getBaseObject(objId)->getICFGNode();
+                        if (!addrNode)
+                        {
+                            hasUnknownSizeTarget = true;
+                            continue;
+                        }
                         for (const SVFStmt* stmt2 : addrNode->getSVFStmts())
                         {
                             if (const AddrStmt* addrStmt = SVFUtil::dyn_cast<AddrStmt>(stmt2))
                             {
-                                size = ae.getAllocaInstByteSize(addrStmt);
+                                const auto bounds = ae.getAllocaInstByteSize(addrStmt);
+                                size = bounds.upperBound;
+                                lower = bounds.lowerBound;
                             }
                         }
                     }
@@ -88,10 +105,18 @@ void BufOverflowDetector::detect(const ICFGNode* node)
                     IntervalValue accessOffset = getAccessOffset(objId, gep);
                     if (accessOffset.ub().getIntNumeral() >= size)
                     {
-                        AEException bug(stmt->toString());
-                        addBugToReporter(bug, stmt->getICFGNode());
+                        addBugToReporter(stmt->getICFGNode(),
+                        {IntervalValue(lower, size), accessOffset}, stmt);
                     }
                 }
+                // Some target has no known allocation size, so report one
+                // alarm with an unbounded size and the GEP's own byte offset.
+                if (hasUnknownSizeTarget)
+                    addBugToReporter(node,
+                {
+                    IntervalValue(0, IntervalValue::plus_infinity()),
+                    ae.getGepByteOffset(gep)
+                }, stmt);
             }
         }
     }
@@ -233,6 +258,7 @@ void BufOverflowDetector::detectExtAPI(const CallICFGNode* call)
     }
 
     // Apply buffer overflow checks based on the determined API type
+    BufferOverflowInfo info;
     if (extType == AbsExtAPI::MEMCPY)
     {
         if (extAPIBufOverflowCheckRules.count(call->getCalledFunction()->getName()) == 0)
@@ -241,15 +267,14 @@ void BufOverflowDetector::detectExtAPI(const CallICFGNode* call)
             return;
         }
         std::vector<std::pair<u32_t, u32_t>> args =
-                                              extAPIBufOverflowCheckRules.at(call->getCalledFunction()->getName());
+            extAPIBufOverflowCheckRules.at(call->getCalledFunction()->getName());
         for (auto arg : args)
         {
             IntervalValue offset = ae.getAbsValue(call->getArgument(arg.second), call).getInterval() - IntervalValue(1);
             const ValVar* argVar = call->getArgument(arg.first);
-            if (!canSafelyAccessMemory(argVar, offset, call))
+            if (!canSafelyAccessMemory(argVar, offset, call, &info))
             {
-                AEException bug(call->toString());
-                addBugToReporter(bug, call);
+                addBugToReporter(call, info);
             }
         }
     }
@@ -261,32 +286,29 @@ void BufOverflowDetector::detectExtAPI(const CallICFGNode* call)
             return;
         }
         std::vector<std::pair<u32_t, u32_t>> args =
-                                              extAPIBufOverflowCheckRules.at(call->getCalledFunction()->getName());
+            extAPIBufOverflowCheckRules.at(call->getCalledFunction()->getName());
         for (auto arg : args)
         {
             IntervalValue offset = ae.getAbsValue(call->getArgument(arg.second), call).getInterval() - IntervalValue(1);
             const ValVar* argVar = call->getArgument(arg.first);
-            if (!canSafelyAccessMemory(argVar, offset, call))
+            if (!canSafelyAccessMemory(argVar, offset, call, &info))
             {
-                AEException bug(call->toString());
-                addBugToReporter(bug, call);
+                addBugToReporter(call, info);
             }
         }
     }
     else if (extType == AbsExtAPI::STRCPY)
     {
-        if (!detectStrcpy(call))
+        if (!detectStrcpy(call, info))
         {
-            AEException bug(call->toString());
-            addBugToReporter(bug, call);
+            addBugToReporter(call, info);
         }
     }
     else if (extType == AbsExtAPI::STRCAT)
     {
-        if (!detectStrcat(call))
+        if (!detectStrcat(call, info))
         {
-            AEException bug(call->toString());
-            addBugToReporter(bug, call);
+            addBugToReporter(call, info);
         }
     }
     else
@@ -307,9 +329,9 @@ void BufOverflowDetector::detectExtAPI(const CallICFGNode* call)
  */
 IntervalValue BufOverflowDetector::getAccessOffset(SVF::NodeID objId, const SVF::GepStmt* gep)
 {
-    SVFIR* svfir = PAG::getPAG();
+    PAG* pag = PAG::getPAG();
     auto& ae = AbstractInterpretation::getAEInstance();
-    auto obj = svfir->getSVFVar(objId);
+    auto obj = pag->getSVFVar(objId);
 
     if (SVFUtil::isa<BaseObjVar>(obj))
     {
@@ -338,14 +360,15 @@ IntervalValue BufOverflowDetector::getAccessOffset(SVF::NodeID objId, const SVF:
  */
 void BufOverflowDetector::updateGepObjOffsetFromBase(const SVF::ICFGNode* node, SVF::AddressValue gepAddrs, SVF::AddressValue objAddrs, SVF::IntervalValue offset)
 {
-    SVFIR* svfir = PAG::getPAG();
+    PAG* pag = PAG::getPAG();
     auto& ae = AbstractInterpretation::getAEInstance();
     const AbstractState& as = ae.getAbsState(node);
 
     for (const auto& objAddr : objAddrs)
     {
         NodeID objId = as.getIDFromAddr(objAddr);
-        auto obj = svfir->getSVFVar(objId);
+        if (pag->isNullOrBlkObj(objId)) continue;
+        auto obj = pag->getSVFVar(objId);
 
         if (SVFUtil::isa<BaseObjVar>(obj))
         {
@@ -355,22 +378,17 @@ void BufOverflowDetector::updateGepObjOffsetFromBase(const SVF::ICFGNode* node, 
             for (const auto& gepAddr : gepAddrs)
             {
                 NodeID gepObj = as.getIDFromAddr(gepAddr);
-                if (const GepObjVar* gepObjVar = SVFUtil::dyn_cast<GepObjVar>(svfir->getSVFVar(gepObj)))
+                if (const GepObjVar* gepObjVar = SVFUtil::dyn_cast<GepObjVar>(pag->getSVFVar(gepObj)))
                 {
                     addToGepObjOffsetFromBase(gepObjVar, offset);
                 }
-                else
+                else if (SVFUtil::isa<BaseObjVar>(pag->getSVFVar(gepObj)) &&
+                         pag->getBaseObject(gepObj) == pag->getBaseObject(objId))
                 {
-                    if (SVFUtil::isa<BaseObjVar>(svfir->getGNode(gepObj))) {
-                        // BaseObjVar implies offset 0, so we can ignore it here as it doesn't need to be 
-                        // tracked in the GepObjOffsetFromBase map (which maps GepObj -> Offset).
-                        // This handles the case where gepAddr resolves to the base object itself 
-                        // (e.g. gep pointing to the start of the array/allocation).
-                    } else {
-                        assert(AbstractState::isNullOrBlackHoleAddr(gepAddr) &&
-                               "GEP object is neither a GepObjVar nor an address without a backing object");
-                    }
+                    // First-field and field-insensitive GEPs retain the base Obj.
                 }
+                // Otherwise the GEP result is null/blackhole, or (with imprecise
+                // address sets) another base object: nothing to record.
             }
         }
         else if (SVFUtil::isa<GepObjVar>(obj))
@@ -382,7 +400,7 @@ void BufOverflowDetector::updateGepObjOffsetFromBase(const SVF::ICFGNode* node, 
             for (const auto& gepAddr : gepAddrs)
             {
                 NodeID gepObj = as.getIDFromAddr(gepAddr);
-                if (const GepObjVar* gepObjVar = SVFUtil::dyn_cast<GepObjVar>(svfir->getSVFVar(gepObj)))
+                if (const GepObjVar* gepObjVar = SVFUtil::dyn_cast<GepObjVar>(pag->getSVFVar(gepObj)))
                 {
                     if (hasGepObjOffsetFromBase(objVar))
                     {
@@ -398,11 +416,13 @@ void BufOverflowDetector::updateGepObjOffsetFromBase(const SVF::ICFGNode* node, 
                                "GEP RHS object has no offset from base");
                     }
                 }
-                else
+                else if (SVFUtil::isa<BaseObjVar>(pag->getSVFVar(gepObj)) &&
+                         pag->getBaseObject(gepObj) == pag->getBaseObject(objId))
                 {
-                    assert(AbstractState::isNullOrBlackHoleAddr(gepAddr) &&
-                           "GEP object is neither a GepObjVar nor an address without a backing object");
+                    // A collapsed field has no distinct GepObjVar offset to record.
                 }
+                // Otherwise the GEP result is null/blackhole, or (with imprecise
+                // address sets) another base object: nothing to record.
             }
         }
     }
@@ -418,38 +438,31 @@ void BufOverflowDetector::updateGepObjOffsetFromBase(const SVF::ICFGNode* node, 
  * @param call Pointer to the call ICFG node.
  * @return True if the memory access is safe, false otherwise.
  */
-bool BufOverflowDetector::detectStrcpy(const CallICFGNode *call)
+bool BufOverflowDetector::detectStrcpy(const CallICFGNode *call, BufferOverflowInfo& info)
 {
     const ValVar* arg0Val = call->getArgument(0);
     const ValVar* arg1Val = call->getArgument(1);
     auto& ae = AbstractInterpretation::getAEInstance();
     IntervalValue strLen = ae.getUtils()->getStrlen(arg1Val, call);
-    return canSafelyAccessMemory(arg0Val, strLen, call);
+    return canSafelyAccessMemory(arg0Val, ae.getUtils()->getStringLastByte(call, strLen), call, &info);
 }
 
-bool BufOverflowDetector::detectStrcat(const CallICFGNode *call)
+bool BufOverflowDetector::detectStrcat(const CallICFGNode *call, BufferOverflowInfo& info)
 {
     auto& ae = AbstractInterpretation::getAEInstance();
     const std::vector<std::string> strcatGroup = {"__strcat_chk", "strcat", "__wcscat_chk", "wcscat"};
     const std::vector<std::string> strncatGroup = {"__strncat_chk", "strncat", "__wcsncat_chk", "wcsncat"};
 
-    if (std::find(strcatGroup.begin(), strcatGroup.end(), call->getCalledFunction()->getName()) != strcatGroup.end())
+    // Detectors see the state after the call, where dst already holds the
+    // concatenation, so strlen(dst) is the index of the new terminator.
+    // If the append overflowed, no terminator is inside dst and the length
+    // stays unbounded above, which keeps the reported access sound.
+    if (std::find(strcatGroup.begin(), strcatGroup.end(), call->getCalledFunction()->getName()) != strcatGroup.end() ||
+            std::find(strncatGroup.begin(), strncatGroup.end(), call->getCalledFunction()->getName()) != strncatGroup.end())
     {
         const ValVar* arg0Val = call->getArgument(0);
-        const ValVar* arg1Val = call->getArgument(1);
-        IntervalValue strLen0 = ae.getUtils()->getStrlen(arg0Val, call);
-        IntervalValue strLen1 = ae.getUtils()->getStrlen(arg1Val, call);
-        IntervalValue totalLen = strLen0 + strLen1;
-        return canSafelyAccessMemory(arg0Val, totalLen, call);
-    }
-    else if (std::find(strncatGroup.begin(), strncatGroup.end(), call->getCalledFunction()->getName()) != strncatGroup.end())
-    {
-        const ValVar* arg0Val = call->getArgument(0);
-        const ValVar* arg2Val = call->getArgument(2);
-        IntervalValue arg2Num = ae.getAbsValue(arg2Val, call).getInterval();
-        IntervalValue strLen0 = ae.getUtils()->getStrlen(arg0Val, call);
-        IntervalValue totalLen = strLen0 + arg2Num;
-        return canSafelyAccessMemory(arg0Val, totalLen, call);
+        IntervalValue totalLen = ae.getUtils()->getStrlen(arg0Val, call);
+        return canSafelyAccessMemory(arg0Val, ae.getUtils()->getStringLastByte(call, totalLen), call, &info);
     }
     else
     {
@@ -469,9 +482,11 @@ bool BufOverflowDetector::detectStrcat(const CallICFGNode *call)
  * @param len The interval value representing the length of the memory access.
  * @return True if the memory access is safe, false otherwise.
  */
-bool BufOverflowDetector::canSafelyAccessMemory(const SVF::ValVar* value, const SVF::IntervalValue& len, const ICFGNode* node)
+bool BufOverflowDetector::canSafelyAccessMemory(const ValVar* value, const IntervalValue& len,
+        const ICFGNode* node, BufferOverflowInfo* info)
 {
-    SVFIR* svfir = PAG::getPAG();
+    if (info) *info = {};
+    PAG* pag = PAG::getPAG();
     auto& ae = AbstractInterpretation::getAEInstance();
 
     AbstractValue ptrVal = ae.getAbsValue(value, node);
@@ -482,39 +497,47 @@ bool BufOverflowDetector::canSafelyAccessMemory(const SVF::ValVar* value, const 
     }
 
     const AddressValue& addresses = ptrVal.getAddrs();
-    if (std::any_of(addresses.begin(), addresses.end(),
-                    AbstractState::isNullOrBlackHoleAddr))
-        return false;
+    if (std::any_of(addresses.begin(), addresses.end(), [&](u32_t addr)
+{
+    return pag->isNullOrBlkObj(ae.getAbsState(node).getIDFromAddr(addr));
+    }))
+    return false;
 
     for (const auto& addr : addresses)
     {
         NodeID objId = ae.getAbsState(node).getIDFromAddr(addr);
         u32_t size = 0;
+        u32_t lower = 0;
         // if the object is a constant size object, get the size directly
-        if (svfir->getBaseObject(objId)->isConstantByteSize())
+        if (pag->getBaseObject(objId)->isConstantByteSize())
         {
-            size = svfir->getBaseObject(objId)->getByteSizeOfObj();
+            size = pag->getBaseObject(objId)->getByteSizeOfObj();
+            lower = size;
         }
         else
         {
             // if the object is not a constant size object, get the size from the addrStmt
-            const ICFGNode* addrNode = svfir->getBaseObject(objId)->getICFGNode();
+            const ICFGNode* addrNode = pag->getBaseObject(objId)->getICFGNode();
+            if (!addrNode)
+                return false;
             for (const SVFStmt* stmt2 : addrNode->getSVFStmts())
             {
                 if (const AddrStmt* addrStmt = SVFUtil::dyn_cast<AddrStmt>(stmt2))
                 {
-                    size = ae.getAllocaInstByteSize(addrStmt);
+                    const auto bounds = ae.getAllocaInstByteSize(addrStmt);
+                    size = bounds.upperBound;
+                    lower = bounds.lowerBound;
                 }
             }
         }
 
         IntervalValue offset(0);
         // if the object is a GepObjVar, get the offset from the base object
-        if (SVFUtil::isa<GepObjVar>(svfir->getSVFVar(objId)))
+        if (SVFUtil::isa<GepObjVar>(pag->getSVFVar(objId)))
         {
-            offset = getGepObjOffsetFromBase(SVFUtil::cast<GepObjVar>(svfir->getSVFVar(objId))) + len;
+            offset = getGepObjOffsetFromBase(SVFUtil::cast<GepObjVar>(pag->getSVFVar(objId))) + len;
         }
-        else if (SVFUtil::isa<BaseObjVar>(svfir->getSVFVar(objId)))
+        else if (SVFUtil::isa<BaseObjVar>(pag->getSVFVar(objId)))
         {
             // if the object is a BaseObjVar, get the offset directly
             offset = len;
@@ -523,6 +546,7 @@ bool BufOverflowDetector::canSafelyAccessMemory(const SVF::ValVar* value, const 
         // if the offset is greater than the size, return false
         if (offset.ub().getIntNumeral() >= size)
         {
+            if (info) *info = {IntervalValue(lower, size), offset};
             return false;
         }
     }
@@ -552,8 +576,7 @@ void NullptrDerefDetector::detect(const ICFGNode* node)
                 const ValVar* rhs = gep->getRHSVar();
                 if (!canSafelyDerefPtr(rhs, node))
                 {
-                    AEException bug(stmt->toString());
-                    addBugToReporter(bug, stmt->getICFGNode());
+                    addBugToReporter(stmt->getICFGNode(), stmt);
                 }
             }
             else if (const LoadStmt* load = SVFUtil::dyn_cast<LoadStmt>(stmt))
@@ -563,8 +586,7 @@ void NullptrDerefDetector::detect(const ICFGNode* node)
                 const ValVar* lhs = load->getLHSVar();
                 if (!canSafelyDerefPtr(lhs, node))
                 {
-                    AEException bug(stmt->toString());
-                    addBugToReporter(bug, stmt->getICFGNode());
+                    addBugToReporter(stmt->getICFGNode(), stmt);
                 }
             }
         }
@@ -677,8 +699,7 @@ void NullptrDerefDetector::detectExtAPI(const CallICFGNode* call)
         const ValVar* argVal = call->getArgument(arg);
         if (argVal && !canSafelyDerefPtr(argVal, call))
         {
-            AEException bug(call->toString());
-            addBugToReporter(bug, call);
+            addBugToReporter(call);
         }
     }
 }

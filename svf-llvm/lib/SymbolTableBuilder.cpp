@@ -43,37 +43,6 @@ using namespace SVF;
 using namespace SVFUtil;
 using namespace LLVMUtil;
 
-ObjTypeInfo* SymbolTableBuilder::createBlkObjTypeInfo(NodeID symId)
-{
-    assert(svfir->isBlkObj(symId));
-    LLVMModuleSet* llvmset = llvmModuleSet();
-    if (svfir->objTypeInfoMap.find(symId)==svfir->objTypeInfoMap.end())
-    {
-        ObjTypeInfo* ti =svfir->createObjTypeInfo(llvmset->getSVFType(
-                             IntegerType::get(llvmset->getContext(), 32)));
-        ti->setNumOfElements(0);
-        svfir->objTypeInfoMap[symId] = ti;
-    }
-    ObjTypeInfo* ti = svfir->objTypeInfoMap[symId];
-    return ti;
-}
-
-ObjTypeInfo* SymbolTableBuilder::createConstantObjTypeInfo(NodeID symId)
-{
-    assert(IRGraph::isConstantSym(symId));
-    LLVMModuleSet* llvmset = llvmModuleSet();
-    if (svfir->objTypeInfoMap.find(symId)==svfir->objTypeInfoMap.end())
-    {
-        ObjTypeInfo* ti = svfir->createObjTypeInfo(
-                              llvmset->getSVFType(IntegerType::get(llvmset->getContext(), 32)));
-        ti->setNumOfElements(0);
-        svfir->objTypeInfoMap[symId] = ti;
-    }
-    ObjTypeInfo* ti = svfir->objTypeInfoMap[symId];
-    return ti;
-}
-
-
 /*!
  *  This method identify which is value sym and which is object sym
  */
@@ -82,18 +51,16 @@ void SymbolTableBuilder::buildMemModel()
     SVFUtil::increaseStackSize();
 
     // Pointer #0 always represents the null pointer.
-    assert(svfir->totalSymNum++ == IRGraph::NullPtr && "Something changed!");
+    assert(pag->totalSymNum++ == PAGBase::NullPtr && "Something changed!");
 
     // Pointer #1 always represents the pointer points-to black hole.
-    assert(svfir->totalSymNum++ == IRGraph::BlkPtr && "Something changed!");
+    assert(pag->totalSymNum++ == PAGBase::BlkPtr && "Something changed!");
 
     // Object #2 is black hole the object that may point to any object
-    assert(svfir->totalSymNum++ == IRGraph::BlackHole && "Something changed!");
-    createBlkObjTypeInfo(IRGraph::BlackHole);
+    assert(pag->totalSymNum++ == PAGBase::BlackHole && "Something changed!");
 
     // Object #3 always represents the unique constant of a program (merging all constants if Options::ModelConsts is disabled)
-    assert(svfir->totalSymNum++ == IRGraph::ConstantObj && "Something changed!");
-    createConstantObjTypeInfo(IRGraph::ConstantObj);
+    assert(pag->totalSymNum++ == PAGBase::ConstantObj && "Something changed!");
 
     for (Module &M : llvmModuleSet()->getLLVMModules())
     {
@@ -242,27 +209,10 @@ void SymbolTableBuilder::buildMemModel()
         }
     }
 
-    svfir->totalSymNum = NodeIDAllocator::get()->endSymbolAllocation();
+    pag->totalSymNum = NodeIDAllocator::get()->endSymbolAllocation();
     if (Options::SymTabPrint())
     {
         llvmModuleSet()->dumpSymTable();
-    }
-}
-
-void SymbolTableBuilder::collectSVFTypeInfo(const Value* val)
-{
-    Type *valType = val->getType();
-    (void)getOrAddSVFTypeInfo(valType);
-    if(isGepConstantExpr(val) || SVFUtil::isa<GetElementPtrInst>(val))
-    {
-        for (bridge_gep_iterator
-                gi = bridge_gep_begin(SVFUtil::cast<User>(val)),
-                ge = bridge_gep_end(SVFUtil::cast<User>(val));
-                gi != ge; ++gi)
-        {
-            const Type* gepTy = *gi;
-            (void)getOrAddSVFTypeInfo(gepTy);
-        }
     }
 }
 
@@ -281,9 +231,6 @@ void SymbolTableBuilder::collectSym(const Value* val)
 
     // create a value sym
     collectVal(val);
-
-    collectSVFTypeInfo(val);
-    collectSVFTypeInfo(LLVMUtil::getGlobalRep(val));
 
     // create an object If it is a heap, stack, global, function.
     if (isObject(val))
@@ -335,9 +282,11 @@ void SymbolTableBuilder::collectObj(const Value* val)
     {
         // if the object pointed by the pointer is a constant data (e.g., i32 0) or a global constant object (e.g. string)
         // then we treat them as one ConstantObj
-        if (isConstantObjSym(val) && !Options::ModelConsts())
+        // the IR features can't be modelled, like Blockaddress still maps to the ConstantObj
+        const bool mcUnmodelled = isConstDataOrAggData(val) && val->getType()->isPointerTy();
+        if (isConstantObjSym(val) && (!Options::ModelConsts() || mcUnmodelled))
         {
-            llvmModuleSet()->objSymMap.insert(std::make_pair(val, svfir->constantSymID()));
+            llvmModuleSet()->objSymMap.insert(std::make_pair(val, pag->constantSymID()));
         }
         // otherwise, we will create an object for each abstract memory location
         else
@@ -345,13 +294,14 @@ void SymbolTableBuilder::collectObj(const Value* val)
             // create obj sym and sym type
             NodeID id = NodeIDAllocator::get()->allocateObjectId();
             llvmModuleSet()->objSymMap.insert(std::make_pair(val, id));
-            DBOUT(DMemModel,
-                  outs() << "create a new obj sym " << id << "\n");
 
-            // create a memory object
-            ObjTypeInfo* ti = createObjTypeInfo(val);
-            assert(svfir->objTypeInfoMap.find(id) == svfir->objTypeInfoMap.end());
-            svfir->objTypeInfoMap[id] = ti;
+            // This does nothing. However, fwInferObjType is stateful and
+            // getting rid of this means things are done in different orders
+            // and that messes things up. The culprit appears to be
+            // _valueToInferSites.
+            delete createObjTypeInfo(val);
+
+            DBOUT(DMemModel, outs() << "created a new obj sym " << id << "\n");
         }
     }
 }
@@ -585,35 +535,22 @@ const Type* SymbolTableBuilder::inferObjType(const Value *startValue)
  */
 const Type* SymbolTableBuilder::inferTypeOfHeapObjOrStaticObj(const Instruction *inst)
 {
-    const Value* startValue = inst;
-    const PointerType *originalPType = SVFUtil::dyn_cast<PointerType>(inst->getType());
     const Type* inferedType = nullptr;
-    assert(originalPType && "empty type?");
     if(LLVMUtil::isHeapAllocExtCallViaRet(inst))
     {
-        if(const Value* v = getFirstUseViaCastInst(inst))
-        {
-            if (const PointerType *newTy = SVFUtil::dyn_cast<PointerType>(v->getType()))
-            {
-                originalPType = newTy;
-            }
-        }
-        inferedType = inferObjType(startValue);
+        inferedType = inferObjType(inst);
     }
     else if(LLVMUtil::isHeapAllocExtCallViaArg(inst))
     {
         const CallBase* cs = LLVMUtil::getLLVMCallSite(inst);
         u32_t arg_pos = LLVMUtil::getHeapAllocHoldingArgPosition(cs->getCalledFunction());
         const Value* arg = cs->getArgOperand(arg_pos);
-        originalPType = SVFUtil::dyn_cast<PointerType>(arg->getType());
-        inferedType = inferObjType(startValue = arg);
+        inferedType = inferObjType(arg);
     }
     else
     {
         assert( false && "not a heap allocation instruction?");
     }
-
-    getTypeInference()->typeSizeDiffTest(originalPType, inferedType, startValue);
 
     return inferedType;
 }
@@ -659,10 +596,11 @@ ObjTypeInfo* SymbolTableBuilder::createObjTypeInfo(const Value* val)
 
     if (objTy)
     {
-        (void) getOrAddSVFTypeInfo(objTy);
         ObjTypeInfo* typeInfo = new ObjTypeInfo(
             llvmModuleSet()->getSVFType(objTy),
-            Options::MaxFieldLimit());
+            Options::MaxFieldLimit(),
+            0
+        );
         initTypeInfo(typeInfo,val, objTy);
         return typeInfo;
     }
@@ -675,7 +613,9 @@ ObjTypeInfo* SymbolTableBuilder::createObjTypeInfo(const Value* val)
         {
             ObjTypeInfo* typeInfo = new ObjTypeInfo(
                 llvmModuleSet()->getSVFType(val->getType()),
-                0);
+                0,
+                0
+            );
             initTypeInfo(typeInfo,val, val->getType());
             return typeInfo;
         }

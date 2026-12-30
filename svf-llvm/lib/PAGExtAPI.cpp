@@ -1,4 +1,4 @@
-//===- SVFIRExtAPI.cpp -- External function IR of SVF ---------------------------------------------//
+//===- PAGExtAPI.cpp -- External function PAG --------------------------------//
 //
 //                     SVF: Static Value-Flow Analysis
 //
@@ -21,13 +21,13 @@
 //===----------------------------------------------------------------------===//
 
 /*
- * SVFIRExtAPI.cpp
+ * PAGExtAPI.cpp
  *
  *  Created on: 18, 5, 2023
  *      Author: Shuangxiang Kan
  */
 
-#include "SVF-LLVM/SVFIRBuilder.h"
+#include "SVF-LLVM/PAGBuilder.h"
 #include "Util/SVFUtil.h"
 #include "SVF-LLVM/SymbolTableBuilder.h"
 #include "SVF-LLVM/ObjTypeInference.h"
@@ -179,7 +179,7 @@ void collectMemcpyFields(
     const Type* llvmType,
     const SVFType* svfType,
     const DataLayout& dl,
-    IRGraph* pag,
+    PAGBase* pag,
     std::vector<MemcpyField>& fields,
     APOffset baseByteOffset = 0,
     APOffset baseFldIdx = 0)
@@ -202,14 +202,20 @@ void collectMemcpyFields(
         return;
     }
 
+    // The LLVM and SVF types are walked one level at a time, so each element's SVF type is
+    // taken from its parent SVF type directly. getOriginalElemType() cannot be used here: it
+    // is keyed by flattened field index, and for nested arrays it returns the innermost
+    // element type, which pairs e.g. [8192 x i8] with i8 one level down.
     if (const auto* structType = SVFUtil::dyn_cast<StructType>(llvmType))
     {
+        const auto* svfStructType = SVFUtil::dyn_cast<SVFStructType>(svfType);
+        assert(svfStructType && "an LLVM struct type maps to an SVFStructType");
         const StructLayout* layout = dl.getStructLayout(const_cast<StructType*>(structType));
         for (u32_t i = 0;
                 i < structType->getNumElements() && fields.size() < maxFields; ++i)
         {
             const Type* elemLLVMType = structType->getElementType(i);
-            const SVFType* elemSVFType = pag->getOriginalElemType(svfType, i);
+            const SVFType* elemSVFType = svfStructType->getFieldTypes()[i];
             if (elemSVFType == nullptr)
                 return;
             APOffset elemByteOffset = baseByteOffset + static_cast<APOffset>(layout->getElementOffset(i));
@@ -221,8 +227,10 @@ void collectMemcpyFields(
 
     if (const auto* arrayType = SVFUtil::dyn_cast<ArrayType>(llvmType))
     {
+        const auto* svfArrayType = SVFUtil::dyn_cast<SVFArrayType>(svfType);
+        assert(svfArrayType && "an LLVM array type maps to an SVFArrayType");
         const Type* elemLLVMType = arrayType->getElementType();
-        const SVFType* elemSVFType = pag->getOriginalElemType(svfType, 0);
+        const SVFType* elemSVFType = svfArrayType->getTypeOfElement();
         if (elemSVFType == nullptr)
             return;
         const APOffset elemByteSize = static_cast<APOffset>(dl.getTypeAllocSize(const_cast<Type*>(elemLLVMType)));
@@ -262,7 +270,7 @@ const Type* getMemcpyLayoutType(const Value* baseValue, const Type* fallbackType
 /*!
  * Find the base type and the max possible offset of an object pointed to by (V).
  */
-const Type* SVFIRBuilder::getBaseTypeAndFlattenedFields(const Value* V, std::vector<AccessPath> &fields, const Value* szValue)
+const Type* PAGBuilder::getBaseTypeAndFlattenedFields(const Value* V, std::vector<AccessPath> &fields, const Value* szValue)
 {
     assert(V);
     const Value* value = getBaseValueForExtArg(V);
@@ -279,7 +287,7 @@ const Type* SVFIRBuilder::getBaseTypeAndFlattenedFields(const Value* V, std::vec
     /// would drop the memcpy/memset effect entirely.
     ///
     /// Unsound scalability trade-off: AccessPaths beyond MaxFieldLimit are omitted,
-    /// so their external-memory effects are not represented in the SVFIR.
+    /// so their external-memory effects are not represented in the PAG.
     numOfElems = std::min(numOfElems, std::max(Options::MaxFieldLimit(), u32_t{1}));
 
     LLVMContext& context = LLVMModuleSet::getLLVMModuleSet()->getContext();
@@ -307,7 +315,7 @@ const Type* SVFIRBuilder::getBaseTypeAndFlattenedFields(const Value* V, std::vec
  * Add the load/store constraints and temp. nodes for the complex constraint
  * *D = *S (where D/S may point to structs).
  */
-void SVFIRBuilder::addComplexConsForExt(Value *D, Value *S, const Value* szValue)
+void PAGBuilder::addComplexConsForExt(Value *D, Value *S, const Value* szValue)
 {
     assert(D && S);
     NodeID vnD= getValueNode(D), vnS= getValueNode(S);
@@ -404,7 +412,7 @@ void SVFIRBuilder::addComplexConsForExt(Value *D, Value *S, const Value* szValue
     }
 }
 
-void SVFIRBuilder::handleNondetArgStoreAtExtCall(const CallBase* cs, const CallICFGNode* callICFGNode)
+void PAGBuilder::handleNondetArgStoreAtExtCall(const CallBase* cs, const CallICFGNode* callICFGNode)
 {
     Set<u32_t> storeTopArgs;
     NodeID src = pag->getBlkPtr();
@@ -460,7 +468,7 @@ void SVFIRBuilder::handleNondetArgStoreAtExtCall(const CallBase* cs, const CallI
     }
 }
 
-void SVFIRBuilder::handleExtCall(const CallBase* cs, const Function* callee)
+void PAGBuilder::handleExtCall(const CallBase* cs, const Function* callee)
 {
     const CallICFGNode *callICFGNode = llvmModuleSet()->getCallICFGNode(cs);
 
@@ -473,10 +481,22 @@ void SVFIRBuilder::handleExtCall(const CallBase* cs, const Function* callee)
         NodeID val = llvmModuleSet()->getValueNode(cs);
         NodeID obj = llvmModuleSet()->getObjectNode(cs);
         addAddrWithHeapSz(obj, val, cs);
-
+        // A realloc-like function moves the contents of the old block to the
+        // new object. extapi.c gives the old block's argument position with
+        // "ReallocPtr:ArgN", e.g. Arg0 for realloc and Arg2 for HeapReAlloc.
         if (llvmModuleSet()->is_realloc(callee))
         {
-            addCopyEdge(getValueNode(cs->getArgOperand(0)), val, CopyStmt::COPYVAL);
+            s32_t oldPos = llvmModuleSet()->get_realloc_ptr_pos(callee);
+            Value* oldPtr = oldPos >= 0 && (u32_t)oldPos < cs->arg_size()
+                            ? cs->getArgOperand(oldPos)
+                            : nullptr;
+            if (oldPtr && oldPtr->getType()->isPointerTy() &&
+                    !SVFUtil::isa<Constant>(oldPtr))
+                addComplexConsForExt(const_cast<CallBase*>(cs), oldPtr,
+                                     nullptr);
+            // The old block may also be returned in place.
+            if (oldPtr && oldPtr->getType()->isPointerTy())
+                addCopyEdge(getValueNode(oldPtr), val, CopyStmt::COPYVAL);
         }
     }
     else if (isHeapAllocExtCallViaArg(callICFGNode))
@@ -499,6 +519,15 @@ void SVFIRBuilder::handleExtCall(const CallBase* cs, const Function* callee)
             writeWrnMsg("Arg receiving new object must be pointer type");
         }
     }
+    else if (llvmModuleSet()->hasExtFuncAnnotation(callee, "STRCAT") ||
+             llvmModuleSet()->hasExtFuncAnnotation(callee, "STRCPY"))
+    {
+        // strcpy/strcat: add only ret = dst. Unlike the memcpy branch below, add no
+        // field copies (addComplexConsForExt), because the copied range depends on
+        // the string contents. AbsExtAPI's strcpy/strcat handlers write dst.
+        if(SVFUtil::isa<PointerType>(cs->getType()))
+            addCopyEdge(getValueNode(cs->getArgOperand(0)), getValueNode(cs), CopyStmt::COPYVAL);
+    }
     else if (LLVMUtil::isMemcpyExtFun(callee))
     {
         // Side-effects similar to void *memcpy(void *dest, const void * src, size_t n)
@@ -513,6 +542,23 @@ void SVFIRBuilder::handleExtCall(const CallBase* cs, const Function* callee)
             addComplexConsForExt(cs->getArgOperand(0), cs->getArgOperand(1), nullptr);
         if(SVFUtil::isa<PointerType>(cs->getType()))
             addCopyEdge(getValueNode(cs->getArgOperand(0)), getValueNode(cs), CopyStmt::COPYVAL);
+    }
+    else if (llvmModuleSet()->hasExtFuncAnnotation(callee, "STRLEN"))
+    {
+        // strlen(p) and wcslen(p) read characters, not just p's address.
+        // For char s[4]="ABC", represent reads of s[0..3] so a write
+        // to s[1] in a callee can reach this call through the SVFG.
+        std::vector<AccessPath> fields;
+        const Value* arg = cs->getArgOperand(0);
+        const Type* type = getBaseTypeAndFlattenedFields(arg, fields, nullptr);
+        for (const AccessPath& field : fields)
+        {
+            const SVFType* elementType = pag->getFlatternedElemType(
+                                             llvmModuleSet()->getSVFType(type),
+                                             field.getConstantStructFldIdx());
+            NodeID address = getGepValVar(arg, field, elementType);
+            addLoadEdge(address, pag->addDummyValNode());
+        }
     }
     else if(LLVMUtil::isMemsetExtFun(callee))
     {
@@ -629,9 +675,9 @@ void SVFIRBuilder::handleExtCall(const CallBase* cs, const Function* callee)
             ///    pag->addIndirectCallsites(cs,pag->getValueNode(fun));
         }
         /// If forkedFun does not pass to spawnee as function type but as void pointer
-        /// remember to update inter-procedural callgraph/SVFIR/SVFG etc. when indirect call targets are resolved
+        /// remember to update inter-procedural callgraph/PAG/SVFG etc. when indirect call targets are resolved
         /// We don't connect the callgraph here, further investigation is need to handle mod-ref during SVFG construction.
     }
 
-    /// TODO: inter-procedural SVFIR edges for thread joins
+    /// TODO: inter-procedural PAG edges for thread joins
 }

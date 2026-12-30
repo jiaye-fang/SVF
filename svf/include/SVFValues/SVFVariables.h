@@ -29,13 +29,13 @@
  *      Author: Xiao Cheng, Yulei Sui
  */
 
-#ifndef INCLUDE_SVFIR_SVFVARIABLE_H_
-#define INCLUDE_SVFIR_SVFVARIABLE_H_
+#ifndef INCLUDE_PAG_SVFVARIABLE_H_
+#define INCLUDE_PAG_SVFVARIABLE_H_
 
 #include "Graphs/BasicBlockG.h"
 #include "Graphs/GenericGraph.h"
-#include "SVFIR/ObjTypeInfo.h"
-#include "SVFIR/SVFStatements.h"
+#include "SVFValues/ObjTypeInfo.h"
+#include "SVFValues/SVFStatements.h"
 #include "Util/GeneralType.h"
 #include "Util/SVFLoopAndDomInfo.h"
 #include "Util/SVFUtil.h"
@@ -47,21 +47,21 @@ class FunObjVar;
 class SVFVar;
 
 /*
- * Program variables in SVFIR (based on PAG nodes)
+ * Program variables in PAG (based on PAG nodes)
  * These represent variables in the program analysis graph
  */
 typedef GenericNode<SVFVar, SVFStmt> GenericPAGNodeTy;
 class SVFVar : public GenericPAGNodeTy
 {
 
-    friend class SVFIRBuilder;
-    friend class IRGraph;
-    friend class SVFIR;
+    friend class PAGBuilder;
+    friend class PAGBase;
+    friend class PAG;
     friend class VFG;
     friend class GraphDBClient;
 
 public:
-    /// Node kinds for SVFIR variables:
+    /// Node kinds for PAG variables:
     /// ValNode - LLVM pointer value
     /// ObjNode - Memory object
     /// RetValNode - Function return value
@@ -110,7 +110,7 @@ public:
         return false;
     }
 
-    /// Check if this node is isolated (no edges) in the SVFIR graph
+    /// Check if this node is isolated (no edges) in the PAG graph
     virtual bool isIsolatedNode() const;
 
     /// Get string name of the represented LLVM value
@@ -357,7 +357,7 @@ public:
 
 
 /**
- * @brief Class representing a function argument variable in the SVFIR
+ * @brief Class representing a function argument variable in the PAG
  *
  * This class models function argument in the program analysis. It extends ValVar
  * to specifically handle function argument.
@@ -556,7 +556,7 @@ public:
  */
 class BaseObjVar : public ObjVar
 {
-    friend class SVFIRBuilder;
+    friend class PAGBuilder;
     friend class GraphDBClient;
 
 private:
@@ -593,6 +593,13 @@ public:
     BaseObjVar(NodeID i, ObjTypeInfo* ti, const ICFGNode* node, PNODEK ty = BaseObjNode)
         : ObjVar(i, ti->getType(), ty), typeInfo(ti), icfgNode(node)
     {
+    }
+
+    /// Clean up memory
+    ~BaseObjVar()
+    {
+        delete typeInfo;
+        typeInfo = nullptr;
     }
 
     virtual const BaseObjVar* getBaseMemObj() const
@@ -745,13 +752,6 @@ public:
     }
     //@}
 
-    /// Clean up memory
-    void destroy()
-    {
-        delete typeInfo;
-        typeInfo = nullptr;
-    }
-
     virtual const FunObjVar* getFunction() const;
 
 };
@@ -861,7 +861,7 @@ public:
 
 
 /**
- * @brief Class representing a heap object variable in the SVFIR
+ * @brief Class representing a heap object variable in the PAG
  *
  * This class models heap-allocated objects in the program analysis. It extends BaseObjVar
  * to specifically handle heap memory locations.
@@ -917,7 +917,7 @@ public:
 
 
 /**
- * @brief Represents a stack-allocated object variable in the SVFIR (SVF Intermediate Representation)
+ * @brief Represents a stack-allocated object variable in the PAG (SVF Intermediate Representation)
  * @inherits BaseObjVar
  *
  * This class models variables that are allocated on the stack in the program.
@@ -979,7 +979,7 @@ class CallGraphNode;
 
 class FunObjVar : public BaseObjVar
 {
-    friend class SVFIRBuilder;
+    friend class PAGBuilder;
     friend class LLVMModuleSet;
     friend class GraphDBClient;
 
@@ -993,10 +993,6 @@ protected:
     inline void setLoopAndDomInfo(SVFLoopAndDomInfo *ld)
     {
         loopAndDom = ld;
-    }
-    inline bool getIsNotRet() const
-    {
-        return isNotRet;
     }
     inline const std::vector<const ArgValVar*> &getArgs() const
     {
@@ -1016,7 +1012,7 @@ private:
     bool intrinsic; /// return true if this function is an intrinsic function (e.g., llvm.dbg), which does not reside in the application code
     bool isAddrTaken; /// return true if this function is address-taken (for indirect call purposes)
     bool isUncalled;    /// return true if this function is never called
-    bool isNotRet;   /// return true if this function never returns
+    bool mayReturn_;   /// true if a ret inst is definitely reachable (control flow), false if not or we can't know.
     bool supVarArg;    /// return true if this function supports variable arguments
     const SVFFunctionType* funcType; /// FunctionType, which is different from the type (PointerType) of this SVF Function
     SVFLoopAndDomInfo* loopAndDom;  /// the loop and dominate information
@@ -1065,8 +1061,8 @@ public:
         delete bbGraph;
     }
 
-    void initFunObjVar(bool decl, bool intrinc, bool addr, bool uncalled, bool notret, bool vararg, const SVFFunctionType *ft,
-                       SVFLoopAndDomInfo *ld, const FunObjVar *real, BasicBlockGraph *bbg,
+    void initFunObjVar(bool decl, bool intrinc, bool addr, bool uncalled, bool mayretval, bool vararg,
+                       const SVFFunctionType *ft, SVFLoopAndDomInfo *ld, const FunObjVar *real, BasicBlockGraph *bbg,
                        const std::vector<const ArgValVar *> &allarg, const SVFBasicBlock *exit);
 
     void setRelDefFun(const FunObjVar *real)
@@ -1105,9 +1101,9 @@ public:
         return isUncalled;
     }
 
-    inline bool hasReturn() const
+    inline bool mayReturn() const
     {
-        return  !isNotRet;
+        return mayReturn_;
     }
 
     /// Returns the FunctionType
@@ -2221,4 +2217,4 @@ public:
 
 } // End namespace SVF
 
-#endif /* INCLUDE_SVFIR_SVFVARIABLE_H_ */
+#endif /* INCLUDE_PAG_SVFVARIABLE_H_ */
