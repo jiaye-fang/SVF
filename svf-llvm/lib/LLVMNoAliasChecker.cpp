@@ -35,7 +35,7 @@ AliasResult LLVMNoAliasChecker::check(NodeID id1, NodeID id2)
 
 const Value* LLVMNoAliasChecker::getNoAliasBase(NodeID id)
 {
-    SVFIR* pag = pta->getPAG();
+    PAG* pag = pta->getPAG();
     if (!pag->hasGNode(id)) return nullptr;
     
     PAGNode* node = pag->getGNode(id);

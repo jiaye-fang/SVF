@@ -116,9 +116,13 @@ std::string getClassNameFromVtblObj(const std::string& vtblName);
  *    { { [4 x i8*] }, [32 x i8] }
  *
  *  See https://github.com/SVF-tools/SVF/issues/1114 for more.
+ *
+ *  Flat arrays are returned in a synthetic struct without changing the global.
+ *  Returns nullptr for declarations or unsupported initializer layouts.
  */
 const ConstantStruct *getVtblStruct(const GlobalValue *vtbl);
 
+/// A carefully crafted input such as `FakeVTable _ZTV1A = {{nullptr, nullptr}};` can forge a vtable; detection is approximate and heuristic.
 bool isValVtbl(const Value* val);
 bool isVirtualCallSite(const CallBase* cs);
 bool isConstructor(const Function* F);

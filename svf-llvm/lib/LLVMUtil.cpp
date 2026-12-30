@@ -28,8 +28,8 @@
  */
 
 #include "SVF-LLVM/LLVMUtil.h"
-#include "SVFIR/ObjTypeInfo.h"
-#include "SVFIR/SVFType.h"
+#include "SVFValues/ObjTypeInfo.h"
+#include "SVFValues/SVFType.h"
 #include <sstream>
 #include <llvm/IRReader/IRReader.h>
 #include <llvm/Support/raw_ostream.h>
@@ -118,15 +118,14 @@ bool LLVMUtil::basicBlockHasRetInst(const BasicBlock* bb)
     return false;
 }
 
-/*!
- * Return true if the function has a return instruction reachable from function entry
- */
-bool LLVMUtil::functionDoesNotRet(const Function*  fun)
+bool LLVMUtil::mayReturn(const Function* fun)
 {
     if (LLVMUtil::isExtCall(fun))
     {
-        return fun->getReturnType()->isVoidTy();
+        // We can't know if the return is reachable.
+        return true;
     }
+
     std::vector<const BasicBlock*> bbVec;
     Set<const BasicBlock*> visited;
     bbVec.push_back(&fun->getEntryBlock());
@@ -136,7 +135,8 @@ bool LLVMUtil::functionDoesNotRet(const Function*  fun)
         bbVec.pop_back();
         if (basicBlockHasRetInst(bb))
         {
-            return false;
+            // Definitely reachable.
+            return true;
         }
 
         for (succ_const_iterator sit = succ_begin(bb), esit = succ_end(bb);
@@ -150,7 +150,9 @@ bool LLVMUtil::functionDoesNotRet(const Function*  fun)
             bbVec.push_back(succbb);
         }
     }
-    return true;
+
+    // Definitely unreachable.
+    return false;
 }
 
 /*!
@@ -471,11 +473,7 @@ const std::string LLVMUtil::getSourceLoc(const Value* val )
                 break;
             }
 #else
-#if LLVM_VERSION_MAJOR > 16
             for (llvm::DbgInfoIntrinsic *DII : llvm::findDbgDeclares(const_cast<Instruction*>(inst)))
-#else
-            for (llvm::DbgInfoIntrinsic *DII : FindDbgDeclareUses(const_cast<Instruction*>(inst)))
-#endif
             {
                 if (llvm::DbgDeclareInst *DDI = SVFUtil::dyn_cast<llvm::DbgDeclareInst>(DII))
                 {

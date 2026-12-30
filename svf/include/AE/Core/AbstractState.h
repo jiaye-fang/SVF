@@ -49,12 +49,13 @@
 #include "AE/Core/AbstractValue.h"
 #include "AE/Core/IntervalValue.h"
 #include "Util/GeneralType.h"
+#include <algorithm>
 
 namespace SVF
 {
 class AbstractState
 {
-    friend class SVFIR2AbsState;
+    friend class PAG2AbsState;
     friend class RelationSolver;
 public:
     typedef Map<u32_t, AbstractValue> VarToAbsValMap;
@@ -139,11 +140,13 @@ public:
 
     static inline bool isNullMem(u32_t addr)
     {
+        assert(isVirtualMemAddress(addr) && "needs to be a virtual memory address");
         return addr == NullMemAddr;
     }
 
     static inline bool isBlackHoleObjAddr(u32_t addr)
     {
+        assert(isVirtualMemAddress(addr) && "needs to be a virtual memory address");
         return addr == BlackHoleObjAddr;
     }
 
@@ -300,7 +303,7 @@ public:
 
     // lhs == rhs for varToValMap
     bool eqVarToValMap(const VarToAbsValMap&lhs, const VarToAbsValMap&rhs) const;
-    // lhs >= rhs for varToValMap
+    // lhs >= rhs for varToValMap: every value of rhs is contained in lhs's
     bool geqVarToValMap(const VarToAbsValMap&lhs, const VarToAbsValMap&rhs) const;
     // lhs == rhs for AbstractState
     bool equals(const AbstractState&other) const;
@@ -332,7 +335,8 @@ public:
     bool operator==(const AbstractState&rhs) const
     {
         return  eqVarToValMap(_varToAbsVal, rhs.getVarToVal()) &&
-                eqVarToValMap(_addrToAbsVal, rhs.getLocToVal());
+                eqVarToValMap(_addrToAbsVal, rhs.getLocToVal()) &&
+                _freedAddrs == rhs._freedAddrs;
     }
 
     bool operator!=(const AbstractState&rhs) const
@@ -347,7 +351,13 @@ public:
 
     bool operator>=(const AbstractState&rhs) const
     {
-        return geqVarToValMap(_varToAbsVal, rhs.getVarToVal()) && geqVarToValMap(_addrToAbsVal, rhs.getLocToVal());
+        return geqVarToValMap(_varToAbsVal, rhs.getVarToVal()) &&
+               geqVarToValMap(_addrToAbsVal, rhs.getLocToVal()) &&
+               std::all_of(rhs._freedAddrs.begin(), rhs._freedAddrs.end(),
+                           [this](NodeID addr)
+        {
+            return _freedAddrs.count(addr) != 0;
+        });
     }
 
     void clear()

@@ -88,6 +88,11 @@ list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}/cmake" "${CMAKE_CURRENT
 set(SVF_BUILD_TYPE ${CMAKE_BUILD_TYPE})
 set(SVF_SHARED_LIBS ${BUILD_SHARED_LIBS})
 
+# Prefer dynamic libraries over static archives on UNIX when building shared libraries
+if(UNIX AND NOT APPLE AND BUILD_SHARED_LIBS)
+  set(CMAKE_FIND_LIBRARY_SUFFIXES ".so" ".a")
+endif()
+
 # =================================================================================
 # SVF options & settings
 # =================================================================================
@@ -363,6 +368,10 @@ install(FILES ${SVF_BINARY_DIR}/include/Util/config.h DESTINATION ${SVF_INSTALL_
 # SVF pkgconf package configuration
 # =================================================================================
 
+set(SVF_CORE_LIBS "-lSvfCore")
+if(MSVC AND NOT BUILD_SHARED_LIBS)
+  string(APPEND SVF_CORE_LIBS " -lSvfCoreExtra")
+endif()
 configure_file(cmake/SVF.pc.in ${SVF_BINARY_DIR}/lib/pkgconfig/SVF.pc @ONLY)
 install(FILES ${SVF_BINARY_DIR}/lib/pkgconfig/SVF.pc DESTINATION ${SVF_INSTALL_PKGCONFDIR})
 

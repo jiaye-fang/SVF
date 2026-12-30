@@ -35,8 +35,18 @@
 #include "Util/ThreadAPI.h"
 #include "Util/Options.h"
 
+#include <llvm/Config/llvm-config.h>
+#include <llvm/TargetParser/Triple.h>
+
 namespace SVF
 {
+
+/// C++ ABI inferred from the target triple.
+enum class TargetABI
+{
+    Itanium,
+    MSVC,
+};
 
 class SVFBasicBlock;
 
@@ -84,7 +94,10 @@ inline double getDoubleValue(const ConstantFP* fpValue)
 
 inline std::pair<s64_t, u64_t> getIntegerValue(const ConstantInt* intValue)
 {
-    if (intValue->getBitWidth() <= 64 && intValue->getBitWidth() >= 1)
+    // An i1 is a boolean: true is 1, like the result of a comparison, not -1.
+    if (intValue->getBitWidth() == 1)
+        return std::make_pair((s64_t)intValue->getZExtValue(), intValue->getZExtValue());
+    else if (intValue->getBitWidth() <= 64 && intValue->getBitWidth() > 1)
         return std::make_pair(intValue->getSExtValue(), intValue->getZExtValue());
     else
         return std::make_pair(0,0);
@@ -129,20 +142,6 @@ inline bool isBlackholeSym(const Value* val)
 inline bool isNullPtrSym(const Value* val)
 {
     return SVFUtil::dyn_cast<ConstantPointerNull>(val);
-}
-
-static inline Type* getPtrElementType(const PointerType* pty)
-{
-#if (LLVM_VERSION_MAJOR < 14)
-    return pty->getPointerElementType();
-#elif (LLVM_VERSION_MAJOR < 17)
-    assert(!pty->isOpaque() && "Opaque Pointer is used, please recompile the source adding '-Xclang -no-opaque-pointers'");
-    return pty->getNonOpaquePointerElementType();
-#else
-    (void)pty; // Suppress warning of unused variable under release build
-    assert(false && "llvm version 17+ only support opaque pointers!");
-    return nullptr;
-#endif
 }
 
 /// Return size of this object based on LLVM value
@@ -198,9 +197,10 @@ inline bool isArgOfUncalledFunction (const Value*  val)
 /// Return true if the function has a return instruction
 bool basicBlockHasRetInst(const BasicBlock* bb);
 
-/// Return true if the function has a return instruction reachable from function
-/// entry
-bool functionDoesNotRet(const Function* fun);
+/// Return true if the function has a reachable return instruction from the entry
+/// block (per control flow) or we don't know. False if we know it definitely does not
+/// reach.
+bool mayReturn(const Function* fun);
 
 /// Get reachable basic block from function entry
 void getFunReachableBBs(const Function* svfFun,
@@ -326,6 +326,29 @@ inline static DataLayout* getDataLayout(Module* mod)
         dl = new DataLayout(mod);
 #endif
     return dl;
+}
+
+inline static llvm::Triple getTargetTriple(const Module* mod)
+{
+    assert(mod && "null module");
+#if LLVM_VERSION_MAJOR >= 21
+    return mod->getTargetTriple();
+#else
+    return llvm::Triple(mod->getTargetTriple());
+#endif
+}
+
+inline static TargetABI detectTargetABI(const llvm::Triple &triple)
+{
+    if (triple.isWindowsMSVCEnvironment())
+        return TargetABI::MSVC;
+
+    if (triple.isWindowsItaniumEnvironment() ||
+            triple.isWindowsGNUEnvironment() ||
+            triple.isWindowsCygwinEnvironment())
+        return TargetABI::Itanium;
+
+    return TargetABI::Itanium;
 }
 
 /// Get the next instructions following control flow

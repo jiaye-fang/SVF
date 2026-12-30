@@ -33,10 +33,11 @@
 #define INCLUDE_SVF_FE_LLVMMODULE_H_
 
 #include "SVF-LLVM/BasicTypes.h"
+#include "SVF-LLVM/LLVMUtil.h"
 #include "Util/Options.h"
 #include "Graphs/BasicBlockG.h"
 #include "Graphs/ICFGNode.h"
-#include "SVFIR/SVFIR.h"
+#include "Graphs/PAG.h"
 
 namespace SVF
 {
@@ -45,7 +46,7 @@ class ObjTypeInference;
 
 class LLVMModuleSet
 {
-    friend class SVFIRBuilder;
+    friend class PAGBuilder;
     friend class ICFGBuilder;
     friend class SymbolTableBuilder;
 
@@ -87,11 +88,14 @@ public:
 private:
     static LLVMModuleSet* llvmModuleSet;
     static bool preProcessed;
-    SVFIR* svfir;
+    PAG* pag;
     ModuleOwnershipMode moduleOwnershipMode = ModuleOwnershipMode::Uninitialized;
     std::unique_ptr<LLVMContext> owned_ctx;
     std::vector<std::unique_ptr<Module>> owned_modules;
     std::vector<std::reference_wrapper<Module>> modules;
+
+    /// C++ ABI of the module being analyzed.
+    TargetABI targetABI = TargetABI::Itanium;
 
     /// Record some "sse_" function declarations used in other ext function definition, e.g., svf_ext_foo(), and svf_ext_foo() used in app functions
     FunctionSetType ExtFuncsVec;
@@ -229,7 +233,7 @@ public:
         return objSymMap;
     }
 
-    /// Get SVFIR Node according to LLVM value
+    /// Get PAG Node according to LLVM value
     ///getNode - Return the node corresponding to the specified pointer.
     NodeID getValueNode(const Value* V);
 
@@ -393,6 +397,11 @@ public:
         return nullptr;
     }
 
+    TargetABI getTargetABI() const
+    {
+        return targetABI;
+    }
+
     LLVMContext& getContext() const
     {
         assert(!empty() && "empty LLVM module!!");
@@ -445,6 +454,9 @@ public:
 
     // Does (F) reallocate a new object?
     bool is_realloc(const Function *F);
+
+    // Get the position of the argument whose block (F) reallocates, or -1
+    s32_t get_realloc_ptr_pos(const Function *F);
 
     // Should (F) be considered "external" (either not defined in the program
     //   or a user-defined version of a known alloc or no-op)?

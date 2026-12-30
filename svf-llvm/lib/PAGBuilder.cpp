@@ -1,4 +1,4 @@
-//===- SVFIRBuilder.cpp -- SVFIR builder-----------------------------------------//
+//===- PAGBuilder.cpp -- PAG builder------------------------------------------//
 //
 //                     SVF: Static Value-Flow Analysis
 //
@@ -21,7 +21,7 @@
 //===----------------------------------------------------------------------===//
 
 /*
- * SVFIRBuilder.cpp
+ * PAGBuilder.cpp
  *
  *  Created on: Nov 1, 2013
  *      Author: Yulei Sui
@@ -29,7 +29,7 @@
  *      Author: Xiao Cheng, Yulei Sui
  */
 
-#include "SVF-LLVM/SVFIRBuilder.h"
+#include "SVF-LLVM/PAGBuilder.h"
 #include "SVF-LLVM/BasicTypes.h"
 #include "SVF-LLVM/CHGBuilder.h"
 #include "SVF-LLVM/CppUtil.h"
@@ -37,7 +37,7 @@
 #include "SVF-LLVM/LLVMUtil.h"
 #include "SVF-LLVM/ObjTypeInference.h"
 #include "SVF-LLVM/SymbolTableBuilder.h"
-#include "SVFIR/PAGBuilderFromFile.h"
+#include "Graphs/PAGBuilderFromFile.h"
 #include "Util/CallGraphBuilder.h"
 #include "Graphs/CallGraph.h"
 #include "Util/Options.h"
@@ -50,15 +50,15 @@ using namespace LLVMUtil;
 
 
 /*!
- * Start building SVFIR here
+ * Start building PAG here
  */
-SVFIR* SVFIRBuilder::build()
+PAG* PAGBuilder::build()
 {
     double startTime = SVFStat::getClk(true);
 
-    DBOUT(DGENERAL, outs() << pasMsg("\t Building SVFIR ...\n"));
+    DBOUT(DGENERAL, outs() << pasMsg("\t Building PAG ...\n"));
 
-    // If the SVFIR has been built before, then we return the unique SVFIR of the program
+    // If the PAG has been built before, then we return the unique PAG of the program
     if(pag->getNodeNumAfterPAGBuild() > 1)
         return pag;
 
@@ -70,9 +70,10 @@ SVFIR* SVFIRBuilder::build()
     pag->icfg = icfgbuilder.build();
 
     /// initial external library information
-    /// initial SVFIR nodes
+    /// initial PAG nodes
     initialiseNodes();
-    /// initial SVFIR edges:
+    initialiseAggregateReturns();
+    /// initial PAG edges:
     ///// handle globals
     visitGlobal();
     ///// collect exception vals in the program
@@ -86,7 +87,7 @@ SVFIR* SVFIRBuilder::build()
     {
         funset.push_back(llvmModuleSet()->getFunObjVar(item));
     }
-    pag->callGraph = callGraphBuilder.buildSVFIRCallGraph(funset);
+    pag->callGraph = callGraphBuilder.buildPAGCallGraph(funset);
 
     CHGraph* chg = new CHGraph();
     CHGBuilder chgbuilder(chg);
@@ -103,7 +104,7 @@ SVFIR* SVFIRBuilder::build()
             /// collect return node of function fun
             if(!fun.isDeclaration())
             {
-                /// Return SVFIR node will not be created for function which can not
+                /// Return PAG node will not be created for function which can not
                 /// reach the return instruction due to call to abort(), exit(),
                 /// etc. In 176.gcc of SPEC 2000, function build_objc_string() from
                 /// c-lang.c shows an example when fun.doesNotReturn() evaluates
@@ -116,7 +117,7 @@ SVFIR* SVFIRBuilder::build()
                 }
 
                 /// To be noted, we do not record arguments which are in declared function without body
-                /// TODO: what about external functions with SVFIR imported by commandline?
+                /// TODO: what about external functions with PAG imported by commandline?
                 for (Function::const_arg_iterator I = fun.arg_begin(), E = fun.arg_end();
                         I != E; ++I)
                 {
@@ -131,6 +132,10 @@ SVFIR* SVFIRBuilder::build()
                     //}
                     pag->addFunArgs(svffun,pag->getValVar(argValNodeId));
                 }
+                auto returns = aggregateReturnParams.find(&fun);
+                if (returns != aggregateReturnParams.end())
+                    for (const auto& field : returns->second)
+                        pag->addFunArgs(svffun, pag->getValVar(field.second));
             }
             for (Function::const_iterator bit = fun.begin(), ebit = fun.end();
                     bit != ebit; ++bit)
@@ -153,11 +158,11 @@ SVFIR* SVFIRBuilder::build()
 
     pag->setNodeNumAfterPAGBuild(pag->getTotalNodeNum());
 
-    // dump SVFIR
+    // dump PAG
     if (Options::PAGDotGraph())
-        pag->dump("svfir_initial");
+        pag->dump("pag_initial");
 
-    // print to command line of the SVFIR graph
+    // print to command line of the PAG graph
     if (Options::PAGPrint())
         pag->print();
 
@@ -171,19 +176,19 @@ SVFIR* SVFIRBuilder::build()
         loopAnalysis.build(pag->getICFG());
     }
 
-    // dump SVFIR as JSON
+    // dump PAG as JSON
     if (!Options::DumpJson().empty())
     {
-        assert(false && "please implement SVFIRWriter::writeJsonToPath");
+        assert(false && "please implement PAGWriter::writeJsonToPath");
     }
 
     double endTime = SVFStat::getClk(true);
-    SVFStat::timeOfBuildingSVFIR = (endTime - startTime) / TIMEINTERVAL;
+    SVFStat::timeOfBuildingPAG = (endTime - startTime) / TIMEINTERVAL;
 
     return pag;
 }
 
-void SVFIRBuilder::initFunObjVar()
+void PAGBuilder::initFunObjVar()
 {
     for (Module& mod : llvmModuleSet()->getLLVMModules())
     {
@@ -211,7 +216,7 @@ void SVFIRBuilder::initFunObjVar()
 
 }
 
-void SVFIRBuilder::initSVFBasicBlock(const Function* func)
+void PAGBuilder::initSVFBasicBlock(const Function* func)
 {
     FunObjVar *svfFun = const_cast<FunObjVar *>(llvmModuleSet()->getFunObjVar(func));
     for (Function::const_iterator bit = func->begin(), ebit = func->end(); bit != ebit; ++bit)
@@ -234,9 +239,6 @@ void SVFIRBuilder::initSVFBasicBlock(const Function* func)
         {
             if (LLVMUtil::basicBlockHasRetInst(bb))
             {
-                assert((LLVMUtil::functionDoesNotRet(func) ||
-                        SVFUtil::isa<ReturnInst>(bb->back())) &&
-                       "last inst must be return inst");
                 svfFun->setExitBlock(svfbb);
             }
         }
@@ -246,15 +248,12 @@ void SVFIRBuilder::initSVFBasicBlock(const Function* func)
     if (svfFun->hasBasicBlock() && svfFun->exitBlock == nullptr)
     {
         SVFBasicBlock* retBB = const_cast<SVFBasicBlock*>(svfFun->back());
-        assert((LLVMUtil::functionDoesNotRet(func) ||
-                SVFUtil::isa<ReturnInst>(&func->back().back())) &&
-               "last inst must be return inst");
         svfFun->setExitBlock(retBB);
     }
 }
 
 
-void SVFIRBuilder::initDomTree(FunObjVar* svffun, const Function* fun)
+void PAGBuilder::initDomTree(FunObjVar* svffun, const Function* fun)
 {
     if (fun->isDeclaration())
         return;
@@ -270,11 +269,7 @@ void SVFIRBuilder::initDomTree(FunObjVar* svffun, const Function* fun)
     for (DominanceFrontierBase::const_iterator dfIter = df.begin(), eDfIter = df.end(); dfIter != eDfIter; dfIter++)
     {
         const BasicBlock* keyBB = dfIter->first;
-#if LLVM_VERSION_MAJOR > 16
         const llvm::SetVector<llvm::BasicBlock* >& domSet = dfIter->second;
-#else
-        const std::set<BasicBlock* >& domSet = dfIter->second;
-#endif
         Set<const SVFBasicBlock*>& valueBasicBlocks = dfBBsMap[llvmModuleSet()->getSVFBasicBlock(keyBB)];
         for (const BasicBlock* bbValue:domSet)
         {
@@ -326,7 +321,7 @@ void SVFIRBuilder::initDomTree(FunObjVar* svffun, const Function* fun)
     }
 }
 
-void SVFIRBuilder::createFunObjVars()
+void PAGBuilder::createFunObjVars()
 {
     std::vector<FunObjVar*> funset;
     // Iterate over all object symbols in the symbol table
@@ -337,14 +332,14 @@ void SVFIRBuilder::createFunObjVars()
         DBOUT(DPAGBuild, outs() << "add obj node " << id << "\n");
 
         // Check if the value is a function and add a function object node
-        pag->addFunObjNode(id, pag->getObjTypeInfo(id), nullptr);
+        pag->addFunObjNode(id, SymbolTableBuilder::createObjTypeInfo(fun), nullptr);
         llvmModuleSet()->LLVMFun2FunObjVar[fun] = cast<FunObjVar>(pag->getGNode(id));
 
         FunObjVar *funObjVar = SVFUtil::cast<FunObjVar>(pag->getGNode(id));
         funset.push_back(funObjVar);
 
         funObjVar->initFunObjVar(fun->isDeclaration(), LLVMUtil::isIntrinsicFun(fun), fun->hasAddressTaken(),
-                                 LLVMUtil::isUncalledFunction(fun), LLVMUtil::functionDoesNotRet(fun), fun->isVarArg(),
+                                 LLVMUtil::isUncalledFunction(fun), LLVMUtil::mayReturn(fun), fun->isVarArg(),
                                  SVFUtil::cast<SVFFunctionType>(llvmModuleSet()->getSVFType(fun->getFunctionType())),
                                  new SVFLoopAndDomInfo, nullptr, nullptr,
                                  {}, nullptr);
@@ -368,7 +363,7 @@ void SVFIRBuilder::createFunObjVars()
     initFunObjVar();
 }
 
-void SVFIRBuilder::initialiseBaseObjVars()
+void PAGBuilder::initialiseBaseObjVars()
 {
     // Iterate over all object symbols in the symbol table
     for (LLVMModuleSet::ValueToIDMapTy::iterator iter =
@@ -384,6 +379,7 @@ void SVFIRBuilder::initialiseBaseObjVars()
 
         // Get the LLVM value corresponding to the symbol
         const Value* llvmValue = iter->first;
+        const NodeID id = iter->second;
 
         const ICFGNode* icfgNode = nullptr;
         if (const Instruction* inst = SVFUtil::dyn_cast<Instruction>(llvmValue))
@@ -392,60 +388,56 @@ void SVFIRBuilder::initialiseBaseObjVars()
                 icfgNode = llvmModuleSet()->getICFGNode(inst);
         }
 
-        // Check if the value is a function and add a function object node
-        if (SVFUtil::dyn_cast<Function>(llvmValue))
+        // Functions have alredy been handled.
+        if (!SVFUtil::dyn_cast<Function>(llvmValue))
         {
-            // already one
+            ObjTypeInfo *oti = SymbolTableBuilder::createObjTypeInfo(llvmValue);
+            // Check if the value is a heap object and add a heap object node
+            if (LLVMUtil::isHeapObj(llvmValue))
+            {
+                pag->addHeapObjNode(id, oti, icfgNode);
+            }
+            // Check if the value is an alloca instruction and add a stack object node
+            else if (LLVMUtil::isStackObj(llvmValue))
+            {
+                pag->addStackObjNode(id, oti, icfgNode);
+            }
+            else if (auto fpValue = SVFUtil::dyn_cast<ConstantFP>(llvmValue))
+            {
+                pag->addConstantFPObjNode(
+                    id, oti, LLVMUtil::getDoubleValue(fpValue), icfgNode
+                );
+            }
+            else if (auto intValue = SVFUtil::dyn_cast<ConstantInt>(llvmValue))
+            {
+                pag->addConstantIntObjNode(
+                    id, oti, LLVMUtil::getIntegerValue(intValue), icfgNode
+                );
+            }
+            else if (SVFUtil::isa<ConstantPointerNull>(llvmValue))
+            {
+                pag->addConstantNullPtrObjNode(id, oti, icfgNode);
+            }
+            else if (SVFUtil::isa<GlobalValue>(llvmValue))
+            {
+                pag->addGlobalObjNode(id, oti, icfgNode);
+            }
+            else if (SVFUtil::isa<ConstantData, ConstantExpr, MetadataAsValue, BlockAddress, ConstantAggregate>(llvmValue))
+            {
+                pag->addConstantDataObjNode(id, oti, icfgNode);
+            }
+            // Add a generic object node for other types of values
+            else
+            {
+                pag->addObjNode(id, oti, icfgNode);
+            }
+            llvmModuleSet()->addToSVFVar2LLVMValueMap(llvmValue, pag->getGNode(iter->second));
         }
-        // Check if the value is a heap object and add a heap object node
-        else if (LLVMUtil::isHeapObj(llvmValue))
-        {
-            NodeID id = llvmModuleSet()->getObjectNode(iter->first);
-            pag->addHeapObjNode(iter->second, pag->getObjTypeInfo(id), icfgNode);
-        }
-        // Check if the value is an alloca instruction and add a stack object node
-        else if (LLVMUtil::isStackObj(llvmValue))
-        {
-            NodeID id = llvmModuleSet()->getObjectNode(iter->first);
-            pag->addStackObjNode(iter->second, pag->getObjTypeInfo(id), icfgNode);
-        }
-        else if (auto fpValue = SVFUtil::dyn_cast<ConstantFP>(llvmValue))
-        {
-            NodeID id = llvmModuleSet()->getObjectNode(iter->first);
-            pag->addConstantFPObjNode(iter->second, pag->getObjTypeInfo(id),  LLVMUtil::getDoubleValue(fpValue), icfgNode);
-        }
-        else if (auto intValue = SVFUtil::dyn_cast<ConstantInt>(llvmValue))
-        {
-            NodeID id = llvmModuleSet()->getObjectNode(iter->first);
-            pag->addConstantIntObjNode(iter->second, pag->getObjTypeInfo(id), LLVMUtil::getIntegerValue(intValue), icfgNode);
-        }
-        else if (SVFUtil::isa<ConstantPointerNull>(llvmValue))
-        {
-            NodeID id = llvmModuleSet()->getObjectNode(iter->first);
-            pag->addConstantNullPtrObjNode(iter->second, pag->getObjTypeInfo(id), icfgNode);
-        }
-        else if (SVFUtil::isa<GlobalValue>(llvmValue))
-        {
-            NodeID id = llvmModuleSet()->getObjectNode(iter->first);
-            pag->addGlobalObjNode(iter->second, pag->getObjTypeInfo(id), icfgNode);
-        }
-        else if (SVFUtil::isa<ConstantData, ConstantExpr, MetadataAsValue, BlockAddress, ConstantAggregate>(llvmValue))
-        {
-            NodeID id = llvmModuleSet()->getObjectNode(iter->first);
-            pag->addConstantDataObjNode(iter->second, pag->getObjTypeInfo(id), icfgNode);
-        }
-        // Add a generic object node for other types of values
-        else
-        {
-            NodeID id = llvmModuleSet()->getObjectNode(iter->first);
-            pag->addObjNode(iter->second, pag->getObjTypeInfo(id), icfgNode);
-        }
-        llvmModuleSet()->addToSVFVar2LLVMValueMap(llvmValue, pag->getGNode(iter->second));
     }
 
 }
 
-void SVFIRBuilder::initialiseValVars()
+void PAGBuilder::initialiseValVars()
 {
     // Iterate over all value symbols in the symbol table
     for (LLVMModuleSet::ValueToIDMapTy::iterator iter =
@@ -527,17 +519,28 @@ void SVFIRBuilder::initialiseValVars()
 /*
  * Initial all the nodes from symbol table
  */
-void SVFIRBuilder::initialiseNodes()
+void PAGBuilder::initialiseNodes()
 {
-    DBOUT(DPAGBuild, outs() << "Initialise SVFIR Nodes ...\n");
+    DBOUT(DPAGBuild, outs() << "Initialise PAG Nodes ...\n");
 
+    const SVFType *i32ty = llvmModuleSet()->getSVFType(
+                               IntegerType::get(llvmModuleSet()->getContext(), 32)
+                           );
 
-    pag->addBlackholeObjNode();
-    pag->addConstantObjNode();
+    ObjTypeInfo* blackholeTypeInfo = pag->createObjTypeInfo(i32ty);
+    blackholeTypeInfo->setNumOfElements(0);
+    pag->addBlackholeObjNode(blackholeTypeInfo);
+
+    ObjTypeInfo* constantTypeInfo = pag->createObjTypeInfo(i32ty);
+    constantTypeInfo->setNumOfElements(0);
+    pag->addConstantObjNode(constantTypeInfo);
+
     pag->addBlackholePtrNode();
+
     addNullPtrNode();
 
     initialiseBaseObjVars();
+
     initialiseValVars();
 
     for (LLVMModuleSet::FunToIDMapTy::iterator iter =
@@ -617,7 +620,7 @@ void SVFIRBuilder::initialiseNodes()
     e.g. field_idx = getelementptr i8, %struct_type %p, i64 1
 
 */
-u32_t SVFIRBuilder::inferFieldIdxFromByteOffset(const llvm::GEPOperator* gepOp, DataLayout *dl, AccessPath& ap, APOffset idx)
+u32_t PAGBuilder::inferFieldIdxFromByteOffset(const llvm::GEPOperator* gepOp, DataLayout *dl, AccessPath& ap, APOffset idx)
 {
     return 0;
 }
@@ -628,7 +631,7 @@ u32_t SVFIRBuilder::inferFieldIdxFromByteOffset(const llvm::GEPOperator* gepOp, 
  * otherwise if "i" is a variable determined by runtime, then it is a variant offset
  * Return TRUE if the offset of this GEP insn is a constant.
  */
-bool SVFIRBuilder::computeGepOffset(const User *V, AccessPath& ap)
+bool PAGBuilder::computeGepOffset(const User *V, AccessPath& ap)
 {
     assert(V);
 
@@ -746,7 +749,7 @@ bool SVFIRBuilder::computeGepOffset(const User *V, AccessPath& ap)
 /*!
  * Handle constant expression, and connect the gep edge
  */
-void SVFIRBuilder::processCE(const Value* val)
+void PAGBuilder::processCE(const Value* val)
 {
     if (const Constant* ref = SVFUtil::dyn_cast<Constant>(val))
     {
@@ -860,7 +863,7 @@ void SVFIRBuilder::processCE(const Value* val)
         else if (SVFUtil::isa<BlockAddress>(ref))
         {
             // blockaddress instruction (e.g. i8* blockaddress(@run_vm, %182))
-            // is treated as constant data object for now, see LLVMUtil.h:397, SymbolTableInfo.cpp:674 and SVFIRBuilder.cpp:183-194
+            // is treated as constant data object for now, see LLVMUtil.h:397, SymbolTableInfo.cpp:674 and PAGBuilder.cpp:183-194
             const Value* cval = getCurrentValue();
             const SVFBasicBlock* cbb = getCurrentBB();
             setCurrentLocation(ref, (SVFBasicBlock*) nullptr);
@@ -880,7 +883,7 @@ void SVFIRBuilder::processCE(const Value* val)
  * FIXME:Here we only get the field that actually used in the program
  * We ignore the initialization of global variable field that not used in the program
  */
-NodeID SVFIRBuilder::getGlobalVarField(const GlobalVariable *gvar, u32_t offset, SVFType* tpy)
+NodeID PAGBuilder::getGlobalVarField(const GlobalVariable *gvar, u32_t offset, SVFType* tpy)
 {
 
     // if the global variable do not have any field needs to be initialized
@@ -907,8 +910,8 @@ NodeID SVFIRBuilder::getGlobalVarField(const GlobalVariable *gvar, u32_t offset,
  * struct Z *m = &z;       // store z m  (pointer type)
  * struct Z n = {10,&z.s}; // store z.s n ,  &z.s constant expression (constant expression)
  */
-void SVFIRBuilder::InitialGlobal(const GlobalVariable *gvar, Constant *C,
-                                 u32_t offset)
+void PAGBuilder::InitialGlobal(const GlobalVariable *gvar, Constant *C,
+                               u32_t offset)
 {
     DBOUT(DPAGBuild, outs() << "global " << LLVMUtil::dumpValue(gvar)
           << " constant initializer: "
@@ -935,7 +938,7 @@ void SVFIRBuilder::InitialGlobal(const GlobalVariable *gvar, Constant *C,
         else if (SVFUtil::isa<BlockAddress>(C))
         {
             // blockaddress instruction (e.g. i8* blockaddress(@run_vm, %182))
-            // is treated as constant data object for now, see LLVMUtil.h:397, SymbolTableInfo.cpp:674 and SVFIRBuilder.cpp:183-194
+            // is treated as constant data object for now, see LLVMUtil.h:397, SymbolTableInfo.cpp:674 and PAGBuilder.cpp:183-194
             processCE(C);
             setCurrentLocation(C, (SVFBasicBlock*) nullptr);
             addAddrEdge(pag->getConstantNode(), src);
@@ -951,7 +954,7 @@ void SVFIRBuilder::InitialGlobal(const GlobalVariable *gvar, Constant *C,
     }
     else if (SVFUtil::isa<ConstantArray, ConstantStruct>(C))
     {
-        if(cppUtil::isValVtbl(gvar) && !Options::VtableInSVFIR())
+        if(cppUtil::isValVtbl(gvar) && !Options::VtableInPAG())
             return;
         for (u32_t i = 0, e = C->getNumOperands(); i != e; i++)
         {
@@ -985,9 +988,9 @@ void SVFIRBuilder::InitialGlobal(const GlobalVariable *gvar, Constant *C,
 }
 
 /*!
- *  Visit global variables for building SVFIR
+ *  Visit global variables for building PAG
  */
-void SVFIRBuilder::visitGlobal()
+void PAGBuilder::visitGlobal()
 {
 
     /// initialize global variable
@@ -1039,9 +1042,9 @@ void SVFIRBuilder::visitGlobal()
 
 /*!
  * Visit alloca instructions
- * Add edge V (dst) <-- O (src), V here is a value node on SVFIR, O is object node on SVFIR
+ * Add edge V (dst) <-- O (src), V here is a value node on PAG, O is object node on PAG
  */
-void SVFIRBuilder::visitAllocaInst(AllocaInst &inst)
+void PAGBuilder::visitAllocaInst(AllocaInst &inst)
 {
 
     // AllocaInst should always be a pointer type
@@ -1060,7 +1063,7 @@ void SVFIRBuilder::visitAllocaInst(AllocaInst &inst)
 /*!
  * Visit phi instructions
  */
-void SVFIRBuilder::visitPHINode(PHINode &inst)
+void PAGBuilder::visitPHINode(PHINode &inst)
 {
 
     DBOUT(DPAGBuild,
@@ -1086,7 +1089,7 @@ void SVFIRBuilder::visitPHINode(PHINode &inst)
 /*
  * Visit load instructions
  */
-void SVFIRBuilder::visitLoadInst(LoadInst &inst)
+void PAGBuilder::visitLoadInst(LoadInst &inst)
 {
     DBOUT(DPAGBuild,
           outs() << "process load " << LLVMUtil::dumpValue(&inst) << "\n");
@@ -1104,7 +1107,7 @@ void SVFIRBuilder::visitLoadInst(LoadInst &inst)
 /*!
  * Visit store instructions
  */
-void SVFIRBuilder::visitStoreInst(StoreInst &inst)
+void PAGBuilder::visitStoreInst(StoreInst &inst)
 {
     // StoreInst itself should always not be a pointer type
     assert(!SVFUtil::isa<PointerType>(inst.getType()));
@@ -1126,7 +1129,7 @@ void SVFIRBuilder::visitStoreInst(StoreInst &inst)
 /*!
  * Visit getelementptr instructions
  */
-void SVFIRBuilder::visitGetElementPtrInst(GetElementPtrInst &inst)
+void PAGBuilder::visitGetElementPtrInst(GetElementPtrInst &inst)
 {
 
     NodeID dst = getValueNode(&inst);
@@ -1166,7 +1169,7 @@ void SVFIRBuilder::visitGetElementPtrInst(GetElementPtrInst &inst)
 /*
  * Visit cast instructions
  */
-void SVFIRBuilder::visitCastInst(CastInst &inst)
+void PAGBuilder::visitCastInst(CastInst &inst)
 {
 
     DBOUT(DPAGBuild,
@@ -1181,7 +1184,7 @@ void SVFIRBuilder::visitCastInst(CastInst &inst)
 /*!
  * Visit Binary Operator
  */
-void SVFIRBuilder::visitBinaryOperator(BinaryOperator &inst)
+void PAGBuilder::visitBinaryOperator(BinaryOperator &inst)
 {
     NodeID dst = getValueNode(&inst);
     assert(inst.getNumOperands() == 2 && "not two operands for BinaryOperator?");
@@ -1196,7 +1199,7 @@ void SVFIRBuilder::visitBinaryOperator(BinaryOperator &inst)
 /*!
  * Visit Unary Operator
  */
-void SVFIRBuilder::visitUnaryOperator(UnaryOperator &inst)
+void PAGBuilder::visitUnaryOperator(UnaryOperator &inst)
 {
     NodeID dst = getValueNode(&inst);
     assert(inst.getNumOperands() == 1 && "not one operand for Unary instruction?");
@@ -1209,7 +1212,7 @@ void SVFIRBuilder::visitUnaryOperator(UnaryOperator &inst)
 /*!
  * Visit compare instruction
  */
-void SVFIRBuilder::visitCmpInst(CmpInst &inst)
+void PAGBuilder::visitCmpInst(CmpInst &inst)
 {
     NodeID dst = getValueNode(&inst);
     assert(inst.getNumOperands() == 2 && "not two operands for compare instruction?");
@@ -1225,7 +1228,7 @@ void SVFIRBuilder::visitCmpInst(CmpInst &inst)
 /*!
  * Visit select instructions
  */
-void SVFIRBuilder::visitSelectInst(SelectInst &inst)
+void PAGBuilder::visitSelectInst(SelectInst &inst)
 {
 
     DBOUT(DPAGBuild,
@@ -1239,17 +1242,17 @@ void SVFIRBuilder::visitSelectInst(SelectInst &inst)
     addSelectStmt(dst,src1,src2, cond);
 }
 
-void SVFIRBuilder::visitCallInst(CallInst &i)
+void PAGBuilder::visitCallInst(CallInst &i)
 {
     visitCallSite(&i);
 }
 
-void SVFIRBuilder::visitInvokeInst(InvokeInst &i)
+void PAGBuilder::visitInvokeInst(InvokeInst &i)
 {
     visitCallSite(&i);
 }
 
-void SVFIRBuilder::visitCallBrInst(CallBrInst &i)
+void PAGBuilder::visitCallBrInst(CallBrInst &i)
 {
     visitCallSite(&i);
 }
@@ -1257,7 +1260,7 @@ void SVFIRBuilder::visitCallBrInst(CallBrInst &i)
 /*
  * Visit callsites
  */
-void SVFIRBuilder::visitCallSite(CallBase* cs)
+void PAGBuilder::visitCallSite(CallBase* cs)
 {
 
     // skip llvm intrinsics
@@ -1280,6 +1283,9 @@ void SVFIRBuilder::visitCallSite(CallBase* cs)
 
     if(!cs->getType()->isVoidTy())
         pag->addCallSiteRets(retBlockNode,pag->getValVar(getValueNode(cs)));
+
+    if (const auto* call = SVFUtil::dyn_cast<CallInst>(cs))
+        addAggregateCallFields(call);
 
     if (callBlockNode->isVirtualCall())
     {
@@ -1307,7 +1313,7 @@ void SVFIRBuilder::visitCallSite(CallBase* cs)
 /*!
  * Visit return instructions of a function
  */
-void SVFIRBuilder::visitReturnInst(ReturnInst &inst)
+void PAGBuilder::visitReturnInst(ReturnInst &inst)
 {
 
     // ReturnInst itself should always not be a pointer type
@@ -1315,6 +1321,8 @@ void SVFIRBuilder::visitReturnInst(ReturnInst &inst)
 
     DBOUT(DPAGBuild,
           outs() << "process return " << LLVMUtil::dumpValue(&inst) << "\n");
+
+    addAggregateReturnStores(inst);
 
     if(Value* src = inst.getReturnValue())
     {
@@ -1329,39 +1337,520 @@ void SVFIRBuilder::visitReturnInst(ReturnInst &inst)
 }
 
 
-/*!
- * visit extract value instructions for structures in registers
- * TODO: for now we just assume the pointer after extraction points to blackhole
- * for example %24 = extractvalue { i32, %struct.s_hash* } %call34, 0
- * %24 is a pointer points to first field of a register value %call34
- * however we can not create %call34 as an memory object, as it is register value.
- * Is that necessary treat extract value as getelementptr instruction later to get more precise results?
- */
-void SVFIRBuilder::visitExtractValueInst(ExtractValueInst  &inst)
+/// Return the type at a constant aggregate path, including fixed vector lanes.
+static const Type* getAggregateFieldType(const Type* type,
+        const std::vector<unsigned>& indices)
 {
-    NodeID dst = getValueNode(&inst);
-    addBlackHoleAddrEdge(dst);
+    for (unsigned index : indices)
+    {
+        if (const auto* structure = SVFUtil::dyn_cast<StructType>(type))
+        {
+            if (index >= structure->getNumElements())
+                return nullptr;
+            type = structure->getElementType(index);
+        }
+        else if (const auto* array = SVFUtil::dyn_cast<ArrayType>(type))
+        {
+            if (index >= array->getNumElements())
+                return nullptr;
+            type = array->getElementType();
+        }
+        else if (const auto* vector = SVFUtil::dyn_cast<llvm::FixedVectorType>(type))
+        {
+            if (index >= vector->getNumElements())
+                return nullptr;
+            type = vector->getElementType();
+        }
+        else
+            return nullptr;
+    }
+    return type;
+}
+
+/// Return the selected fixed-vector lane, or no lane for other vector types,
+/// variable indices and out-of-range indices.
+static std::optional<unsigned> getFixedVectorLane(const Type* type,
+        const Value* index)
+{
+    const auto* vector = SVFUtil::dyn_cast<llvm::FixedVectorType>(type);
+    const auto* constant = SVFUtil::dyn_cast<ConstantInt>(index);
+    if (!vector || !constant ||
+            constant->getValue().uge(vector->getNumElements()))
+        return std::nullopt;
+    return static_cast<unsigned>(constant->getZExtValue());
+}
+
+/// Describe one field definition without emitting any PAG statements.
+bool PAGBuilder::getAggregateFieldOperands(const AggregateFieldKey& field,
+        std::vector<AggregateFieldKey>& operands)
+{
+    const Value* value = field.first;
+    const AggregateField& path = field.second;
+    if (path.empty())
+        return value->getType()->isPointerTy() && !SVFUtil::isa<ConstantExpr>(value) &&
+               !SVFUtil::isa<UndefValue>(value) && llvmModuleSet()->hasValueNode(value);
+    // insertvalue and insertelement replace one field. For example, in
+    //   %b = insertvalue {ptr, ptr} %a, ptr %q, 1
+    // field {1} of %b is %q, and field {0} of %b is field {0} of %a.
+    const Value* original = nullptr;
+    const Value* inserted = nullptr;
+    AggregateField insertedPath;
+    if (const auto* insert = SVFUtil::dyn_cast<InsertValueInst>(value))
+    {
+        original = insert->getAggregateOperand();
+        inserted = insert->getInsertedValueOperand();
+        insertedPath.assign(insert->idx_begin(), insert->idx_end());
+    }
+    else if (const auto* insert = SVFUtil::dyn_cast<InsertElementInst>(value))
+    {
+        const auto lane = getFixedVectorLane(insert->getType(),
+                                             insert->getOperand(2));
+        if (!lane)
+            return false;
+        original = insert->getOperand(0);
+        inserted = insert->getOperand(1);
+        insertedPath = {*lane};
+    }
+
+    if (inserted)
+    {
+        const size_t commonLength = std::min(insertedPath.size(), path.size());
+        if (!std::equal(insertedPath.begin(), insertedPath.begin() + commonLength, path.begin()))
+            operands.emplace_back(original, path);
+        else if (insertedPath.size() <= path.size())
+            operands.emplace_back(inserted,
+                                  AggregateField(path.begin() + insertedPath.size(), path.end()));
+        else
+            return false;
+    }
+    else if (const auto* extract = SVFUtil::dyn_cast<ExtractValueInst>(value))
+    {
+        AggregateField outer(extract->idx_begin(), extract->idx_end());
+        outer.insert(outer.end(), path.begin(), path.end());
+        operands.emplace_back(extract->getAggregateOperand(), std::move(outer));
+    }
+    else if (const auto* phi = SVFUtil::dyn_cast<PHINode>(value))
+    {
+        for (const Value* incoming : phi->incoming_values())
+            operands.emplace_back(incoming, path);
+    }
+    else if (const auto* select = SVFUtil::dyn_cast<SelectInst>(value))
+    {
+        if (!select->getCondition()->getType()->isIntegerTy(1))
+            return false;
+        operands.emplace_back(select->getTrueValue(), path);
+        operands.emplace_back(select->getFalseValue(), path);
+    }
+    else if (const auto* freeze = SVFUtil::dyn_cast<FreezeInst>(value))
+        operands.emplace_back(freeze->getOperand(0), path);
+    else if (const auto* shuffle = SVFUtil::dyn_cast<ShuffleVectorInst>(value))
+    {
+        const auto* vector = SVFUtil::dyn_cast<llvm::FixedVectorType>(shuffle->getOperand(0)->getType());
+        if (!vector || path.size() != 1)
+            return false;
+        int index = shuffle->getMaskValue(path.front());
+        if (index < 0)
+            return false;
+        unsigned width = vector->getNumElements();
+        operands.emplace_back(shuffle->getOperand(static_cast<unsigned>(index) / width),
+                              AggregateField{static_cast<unsigned>(index) % width});
+    }
+    else if (const auto* constant = SVFUtil::dyn_cast<Constant>(value))
+    {
+        for (unsigned index : path)
+        {
+            constant = constant->getAggregateElement(index);
+            if (!constant)
+                return false;
+        }
+        operands.emplace_back(constant, AggregateField{});
+    }
+    else
+        // Aggregate arguments, calls and loads need their own field interfaces.
+        return false;
+    return !operands.empty();
 }
 
 /*!
- * The �extractelement� instruction extracts a single scalar element from a vector at a specified index.
- * TODO: for now we just assume the pointer after extraction points to blackhole
- * The first operand of an �extractelement� instruction is a value of vector type.
- * The second operand is an index indicating the position from which to extract the element.
+ * Return the node for (aggregate, indices), reusing cached fields.
+ * Unsupported dependencies return false without changing PAG or node.
  *
- * <result> = extractelement <4 x i32> %vec, i32 0    ; yields i32
+ * Here, the field node for (%a, {0}) copies %p; %x copies that node:
+ *   define ptr @field(ptr %p) {
+ *     %a = insertvalue { ptr } poison, ptr %p, 0
+ *     %x = extractvalue { ptr } %a, 0
+ *     ret ptr %x
+ *   }
  */
-void SVFIRBuilder::visitExtractElementInst(ExtractElementInst &inst)
+bool PAGBuilder::getAggregateFieldNode(const Value* aggregate,
+                                       const AggregateField& indices, NodeID& node)
+{
+    const AggregateFieldKey root{aggregate, indices};
+    // Discovery order keeps field NodeIDs stable across -write-ander and
+    // -read-ander runs; Value-pointer hash order can swap their points-to sets.
+    std::vector<std::pair<AggregateFieldKey, std::vector<AggregateFieldKey>>>
+    definitions;
+    Set<AggregateFieldKey> discovered;
+    std::vector<AggregateFieldKey> worklist{root};
+    while (!worklist.empty())
+    {
+        AggregateFieldKey field = std::move(worklist.back());
+        worklist.pop_back();
+        if (aggregateFieldNodes.count(field) ||
+                !discovered.insert(field).second)
+            continue;
+        const Type* type = getAggregateFieldType(field.first->getType(), field.second);
+        if (!type || !type->isPointerTy())
+            return false;
+        definitions.emplace_back(field, std::vector<AggregateFieldKey>());
+        auto& operands = definitions.back().second;
+        if (!getAggregateFieldOperands(field, operands))
+            return false;
+        worklist.insert(worklist.end(), operands.begin(), operands.end());
+    }
+
+    // Validate the entire dependency graph before changing PAG. Allocate every
+    // field before wiring definitions, including loop-carried Phi/Select cycles.
+    for (const auto& definition : definitions)
+    {
+        const AggregateFieldKey& field = definition.first;
+        NodeID id;
+        if (field.second.empty())
+            id = getValueNode(field.first);
+        else if (SVFUtil::isa<Constant>(field.first))
+            id = getValueNode(definition.second.front().first);
+        else
+        {
+            const auto* producer = SVFUtil::cast<Instruction>(field.first);
+            const Type* type = getAggregateFieldType(producer->getType(), field.second);
+            id = NodeIDAllocator::get()->allocateValueId();
+            pag->addValNode(id, llvmModuleSet()->getSVFType(type),
+                            llvmModuleSet()->getICFGNode(producer));
+            llvmModuleSet()->addToSVFVar2LLVMValueMap(producer, pag->getGNode(id));
+        }
+        aggregateFieldNodes.emplace(field, id);
+    }
+
+    const Value* savedValue = curVal;
+    const SVFBasicBlock* savedBB = curBB;
+    for (const auto& definition : definitions)
+    {
+        const AggregateFieldKey& field = definition.first;
+        if (field.second.empty() || SVFUtil::isa<Constant>(field.first))
+            continue;
+        const auto* producer = SVFUtil::cast<Instruction>(field.first);
+        const auto& operands = definition.second;
+        NodeID dst = aggregateFieldNodes.at(field);
+        setCurrentLocation(producer, producer->getParent());
+        if (const auto* phi = SVFUtil::dyn_cast<PHINode>(producer))
+        {
+            for (unsigned i = 0; i < operands.size(); ++i)
+                addPhiStmt(dst, aggregateFieldNodes.at(operands[i]),
+                           llvmModuleSet()->getICFGNode(phi->getIncomingBlock(i)->getTerminator()));
+        }
+        else if (const auto* select = SVFUtil::dyn_cast<SelectInst>(producer))
+            addSelectStmt(dst, aggregateFieldNodes.at(operands[0]),
+                          aggregateFieldNodes.at(operands[1]), getValueNode(select->getCondition()));
+        else
+            addCopyEdge(aggregateFieldNodes.at(operands.front()), dst, CopyStmt::COPYVAL);
+    }
+    setCurrentLocation(savedValue, savedBB);
+    node = aggregateFieldNodes.at(root);
+    return true;
+}
+
+/// Require a returning, nonvariadic definition whose uses are all ordinary
+/// direct calls with matching types, so each call can pass the output pointers.
+static bool canModelAggregateReturn(const Function* fun)
+{
+    if (!fun || LLVMUtil::isExtCall(fun) || fun->isVarArg() ||
+            fun->doesNotReturn() || !fun->getReturnType()->isAggregateType() ||
+            fun->hasAddressTaken())
+        return false;
+    for (const User* user : fun->users())
+    {
+        const auto* call = SVFUtil::dyn_cast<CallInst>(user);
+        if (!call || call->getCalledFunction() != fun ||
+                call->getFunctionType() != fun->getFunctionType())
+            return false;
+    }
+    return true;
+}
+
+/// Discover demanded fields and preallocate output parameters, slots and
+/// snapshots before visiting instructions. See the aggregate return example
+/// in PAGBuilder.h.
+void PAGBuilder::initialiseAggregateReturns()
+{
+    const auto demands = discoverAggregateReturnFields();
+    const SVFType* pointerType = llvmModuleSet()->getSVFType(
+                                     PointerType::getUnqual(llvmModuleSet()->getContext()));
+    // Serialized points-to sets use NodeIDs. Allocate in function order,
+    // independent of pointer-keyed hash table iteration.
+    for (const Function* fun : llvmModuleSet()->getFunctionSet())
+    {
+        auto found = demands.find(fun);
+        if (found == demands.end())
+            continue;
+        createAggregateReturnParams(fun, found->second, pointerType);
+        createAggregateCallSlots(fun, pointerType);
+    }
+}
+
+/// Find the fields of each callee's returned aggregate that callers extract,
+/// such as field {0} of make in the aggregate return example. Paths that
+/// getAggregateFieldOperands cannot follow are skipped; getAggregateFieldNode
+/// later decides which extracted fields are modeled.
+PAGBuilder::AggregateReturnFields
+PAGBuilder::discoverAggregateReturnFields()
+{
+    std::vector<AggregateFieldKey> worklist;
+    for (Module& module : llvmModuleSet()->getLLVMModules())
+        for (const Function& fun : module)
+            for (const BasicBlock& bb : fun)
+                for (const Instruction& inst : bb)
+                {
+                    if (auto field = getExtractedField(inst))
+                        worklist.push_back(std::move(*field));
+                }
+
+    // Discover callee demands without materializing local field definitions.
+    // Calls cross into return operands; other producers use the shared grammar.
+    AggregateReturnFields demands;
+    Set<AggregateFieldKey> visited;
+    while (!worklist.empty())
+    {
+        AggregateFieldKey field = std::move(worklist.back());
+        worklist.pop_back();
+        if (!visited.insert(field).second || field.second.empty())
+            continue;
+        if (const auto* call = SVFUtil::dyn_cast<CallInst>(field.first))
+        {
+            const Function* callee = call->getCalledFunction();
+            if (!canModelAggregateReturn(callee) ||
+                    !demands[callee].insert(field.second).second)
+                continue;
+            for (const BasicBlock& bb : *callee)
+                if (const auto* ret = SVFUtil::dyn_cast<ReturnInst>(bb.getTerminator()))
+                    if (ret->getReturnValue())
+                        worklist.emplace_back(ret->getReturnValue(), field.second);
+        }
+        else
+        {
+            std::vector<AggregateFieldKey> operands;
+            if (getAggregateFieldOperands(field, operands))
+                worklist.insert(worklist.end(), operands.begin(), operands.end());
+        }
+    }
+    return demands;
+}
+
+/// Add one output parameter to fun for each demanded field, in field-path
+/// order (out_obj in the aggregate return example). The LLVM signature does
+/// not change.
+void PAGBuilder::createAggregateReturnParams(const Function* fun,
+        const std::set<AggregateField>& fields, const SVFType* pointerType)
+{
+    FunObjVar* svfFun =
+        const_cast<FunObjVar*>(llvmModuleSet()->getFunObjVar(fun));
+    const FunEntryICFGNode* entry = pag->getICFG()->getFunEntryICFGNode(svfFun);
+    auto& params = aggregateReturnParams[fun];
+    for (const AggregateField& field : fields)
+    {
+        NodeID id = NodeIDAllocator::get()->allocateValueId();
+        pag->addArgValNode(id, svfFun->arg_size(), entry, svfFun, pointerType);
+        auto* arg = SVFUtil::cast<ArgValVar>(pag->getGNode(id));
+        svfFun->addArgument(arg);
+        // Like RetValPN, the synthetic parameter uses its function as a
+        // diagnostic source; it does not add or replace an LLVM argument.
+        llvmModuleSet()->addToSVFVar2LLVMValueMap(fun, arg);
+        arg->setName("aggregate_return_" + std::to_string(arg->getArgNo()));
+        params.emplace(field, id);
+    }
+}
+
+/// At every call to fun, create a slot, its address and its snapshot for each
+/// output parameter (obj, A and V in the aggregate return example). The
+/// address is defined at the call, and the snapshot is loaded at the
+/// instruction after the call.
+void PAGBuilder::createAggregateCallSlots(const Function* fun,
+        const SVFType* pointerType)
+{
+    const auto& params = aggregateReturnParams.at(fun);
+    // LLVM use-list order can change on bitcode reload. Order calls by
+    // their ICFG IDs so each call receives the same slot IDs on readback.
+    std::vector<const CallInst*> calls;
+    for (const User* user : fun->users())
+        calls.push_back(SVFUtil::cast<CallInst>(user));
+    std::sort(calls.begin(), calls.end(), [this](const CallInst* lhs,
+              const CallInst* rhs)
+    {
+        return llvmModuleSet()->getCallICFGNode(lhs)->getId() <
+               llvmModuleSet()->getCallICFGNode(rhs)->getId();
+    });
+    const Value* savedValue = curVal;
+    const SVFBasicBlock* savedBB = curBB;
+    // Include calls with unused results to keep actual/formal lists aligned.
+    for (const CallInst* call : calls)
+    {
+        std::vector<const Instruction*> next;
+        LLVMUtil::getNextInsts(call, next);
+        assert(next.size() == 1 && "ordinary call must have one continuation");
+        const Instruction* continuation = next.front();
+        auto& args = aggregateCallArgs[call];
+        ICFGNode* callNode = llvmModuleSet()->getCallICFGNode(call);
+        ICFGNode* resumeNode = llvmModuleSet()->getICFGNode(continuation);
+        for (const auto& param : params)
+        {
+            // DummyObjVar keeps the static slot nonlocal to the callee
+            // in MemSSA. Later extracts read the SSA snapshot rather
+            // than the reused slot contents.
+            NodeID objId = pag->addDummyObjNode(pointerType);
+            pag->getAllFieldsObjVars(objId).set(objId);
+            DummyObjVar *obj = SVFUtil::cast<DummyObjVar>(pag->getGNode(objId));
+            obj->getTypeInfo()->setNumOfElements(1);
+            obj->getTypeInfo()->setByteSizeOfObj(pointerType->getByteSize());
+            NodeID address = pag->addDummyValNode(
+                                 NodeIDAllocator::get()->allocateValueId(), callNode);
+            NodeID value = pag->addDummyValNode(
+                               NodeIDAllocator::get()->allocateValueId(), resumeNode);
+            args.emplace(param.first, address);
+            // Call fields use the same identity as local aggregate fields.
+            assert(!aggregateFieldNodes.count({call, param.first}) &&
+                   "call field registered twice");
+            aggregateFieldNodes.emplace(
+                AggregateFieldKey{call, param.first}, value);
+            setCurrentLocation(call, call->getParent());
+            addAddrEdge(objId, address);
+            // Snapshots must precede field statements at the continuation,
+            // even when LLVM block order differs from dominance order.
+            setCurrentLocation(continuation, continuation->getParent());
+            addLoadEdge(address, value);
+        }
+    }
+    setCurrentLocation(savedValue, savedBB);
+}
+
+/// Append the slot addresses of call as actual output arguments and pass each
+/// to the callee's output parameter. createAggregateCallSlots has already
+/// created the slots, their addresses and the snapshot loads.
+void PAGBuilder::addAggregateCallFields(const CallInst* call)
+{
+    auto found = aggregateCallArgs.find(call);
+    if (found == aggregateCallArgs.end())
+        return;
+    CallICFGNode* callNode = llvmModuleSet()->getCallICFGNode(call);
+    const FunObjVar* callee = llvmModuleSet()->getFunObjVar(call->getCalledFunction());
+    FunEntryICFGNode* entry = pag->getICFG()->getFunEntryICFGNode(callee);
+    const auto& params = aggregateReturnParams.at(call->getCalledFunction());
+    for (const auto& arg : found->second)
+    {
+        pag->addCallSiteArgs(callNode, pag->getValVar(arg.second));
+        addCallEdge(arg.second, params.at(arg.first), callNode, entry);
+    }
+}
+
+/// Store shared field nodes into the callee's output parameters. An unsupported
+/// field gets its own fallback; supported siblings keep their shared definitions.
+void PAGBuilder::addAggregateReturnStores(ReturnInst& inst)
+{
+    auto found = aggregateReturnParams.find(inst.getFunction());
+    if (found == aggregateReturnParams.end() || !inst.getReturnValue())
+        return;
+    // Keep each store on its own return path, before the shared function exit.
+    ICFGNode* location = llvmModuleSet()->getICFGNode(&inst);
+    for (const auto& field : found->second)
+    {
+        NodeID value;
+        if (!getAggregateFieldNode(inst.getReturnValue(), field.first, value))
+        {
+            value = pag->addDummyValNode(NodeIDAllocator::get()->allocateValueId(), location);
+            addBlackHoleAddrEdge(value);
+        }
+        addStoreEdge(value, field.second);
+    }
+}
+
+/// Get the aggregate and field path that a pointer extractvalue, or a pointer
+/// extractelement with a constant index, reads. For example,
+///   %x = extractvalue {ptr, ptr} %a, 0
+/// reads field {0} of %a.
+std::optional<PAGBuilder::AggregateFieldKey>
+PAGBuilder::getExtractedField(const Instruction& inst)
+{
+    if (!inst.getType()->isPointerTy())
+        return std::nullopt;
+    if (const auto* extract = SVFUtil::dyn_cast<ExtractValueInst>(&inst))
+    {
+        return AggregateFieldKey
+        {
+            extract->getAggregateOperand(),
+            AggregateField(extract->idx_begin(), extract->idx_end())};
+    }
+    const auto* extract = SVFUtil::dyn_cast<ExtractElementInst>(&inst);
+    if (!extract)
+        return std::nullopt;
+    const auto lane = getFixedVectorLane(extract->getVectorOperandType(),
+                                         extract->getIndexOperand());
+    if (!lane)
+        return std::nullopt;
+    return AggregateFieldKey{extract->getVectorOperand(),
+                             AggregateField{*lane}};
+}
+
+/// Copy an extracted pointer from its shared field definition. Unsupported
+/// fields keep the existing black-hole fallback.
+void PAGBuilder::addExtractedFieldCopy(Instruction& inst)
 {
     NodeID dst = getValueNode(&inst);
-    addBlackHoleAddrEdge(dst);
+    const auto field = getExtractedField(inst);
+    NodeID src;
+    if (field && getAggregateFieldNode(field->first, field->second, src))
+        addCopyEdge(src, dst, CopyStmt::COPYVAL);
+    else
+        addBlackHoleAddrEdge(dst);
+}
+
+/*!
+ * Extract a pointer from a register aggregate using its shared field definition.
+ * For example:
+ *   %a = insertvalue {ptr} poison, ptr %p, 0
+ *   %b = insertvalue {ptr} poison, ptr %q, 0
+ *   %s = select i1 %cond, {ptr} %a, {ptr} %b
+ *   %r = extractvalue {ptr} %s, 0
+ *
+ * getAggregateFieldNode(%s, {0}, field) creates field copies at %a and %b and
+ * a SelectStmt with %cond at %s. This visitor adds one CopyStmt from field to
+ * %r. Further extracts of %s's field 0 reuse that definition. Unsupported
+ * fields keep the existing black-hole fallback.
+ */
+void PAGBuilder::visitExtractValueInst(ExtractValueInst &inst)
+{
+    addExtractedFieldCopy(inst);
+}
+
+/*!
+ * Extract a constant pointer lane using the same field model as extractvalue.
+ * For example:
+ *   %a = insertelement <2 x ptr> poison, ptr %p, i32 0
+ *   %b = insertelement <2 x ptr> poison, ptr %q, i32 0
+ *   %s = select i1 %cond, <2 x ptr> %a, <2 x ptr> %b
+ *   %r = extractelement <2 x ptr> %s, i32 0
+ *
+ * Lane 0 is AggregateField{0}: its copies and conditional SelectStmt are defined
+ * at %a, %b and %s, then this visitor copies the lane into %r. Dynamic indices,
+ * scalable vectors and unsupported lane definitions keep the existing fallback.
+ */
+void PAGBuilder::visitExtractElementInst(ExtractElementInst &inst)
+{
+    addExtractedFieldCopy(inst);
 }
 
 /*!
  * Branch and switch instructions are treated as UnaryOP
  * br %cmp label %if.then, label %if.else
  */
-void SVFIRBuilder::visitBranchInst(BranchInst &inst)
+void PAGBuilder::visitBranchInst(BranchInst &inst)
 {
     NodeID brinst = getValueNode(&inst);
     NodeID cond;
@@ -1439,26 +1928,37 @@ void SVFIRBuilder::visitBranchInst(BranchInst &inst)
  * ]
  * Note: default case value is nullptr
  */
-/// For larger number, we preserve case value just -1 now
-/// see more: https://github.com/SVF-tools/SVF/pull/992
-
-/// The following implementation follows ICFGBuilder::processFunBody
-void SVFIRBuilder::visitSwitchInst(SwitchInst &inst)
+/// Preserve LLVM switch destinations and case values in BranchStmt.
+void PAGBuilder::visitSwitchInst(SwitchInst &inst)
 {
     NodeID brinst = getValueNode(&inst);
     NodeID cond = getValueNode(inst.getCondition());
 
     BranchStmt::SuccAndCondPairVec successors;
     std::vector<const Instruction*> nextInsts;
+    // Resolve each LLVM successor to its first non-intrinsic instruction.
     LLVMUtil::getNextInsts(&inst, nextInsts);
-    for (const Instruction* succInst : nextInsts)
+
+    // Record default first and -1 is the getSuccessorCondValue(default iter, usually 0)
+    successors.emplace_back(llvmModuleSet()->getICFGNode(nextInsts.front()), -1);
+
+    // switch (x) {
+    // case 1:
+    // case 2: work(); break;
+    // default: other(); break;
+    // }
+    // Both cases jump to the same call instruction, work(). Keep two records
+    // for that call's ICFG node: one with case value 1, one with case value 2.
+    // findCaseDest() returns nullptr for a block shared by multiple cases.
+    // Read the value from each case, not from its destination block.
+    for (const auto& switchCase : inst.cases())
     {
-        /// branch condition value
-        const ConstantInt* condVal = inst.findCaseDest(const_cast<BasicBlock*>(succInst->getParent()));
-        /// default case is set to -1;
+        const ConstantInt* condVal = switchCase.getCaseValue();
         s64_t val = -1;
-        if (condVal && condVal->getBitWidth() <= 64)
-            val = (u32_t)LLVMUtil::getIntegerValue(condVal).first;
+        if (condVal->getBitWidth() <= 64)
+            val = LLVMUtil::getIntegerValue(condVal).first;
+        // In the example, both cases resolve to the same call to work().
+        const Instruction* succInst = nextInsts[switchCase.getSuccessorIndex()];
         const ICFGNode* icfgNode = llvmModuleSet()->getICFGNode(succInst);
         successors.push_back(std::make_pair(icfgNode, val));
     }
@@ -1479,7 +1979,7 @@ void SVFIRBuilder::visitSwitchInst(SwitchInst &inst)
 /// ; Read a single integer argument from %ap2
 /// %tmp = va_arg i8* %ap2, i32 (VAArgInst)
 /// TODO: for now, create a copy edge from %ap2 to %tmp, we assume here %tmp should point to the n-th argument of the var_args
-void SVFIRBuilder::visitVAArgInst(VAArgInst &inst)
+void PAGBuilder::visitVAArgInst(VAArgInst &inst)
 {
     NodeID dst = getValueNode(&inst);
     Value* opnd = inst.getPointerOperand();
@@ -1491,7 +1991,7 @@ void SVFIRBuilder::visitVAArgInst(VAArgInst &inst)
 /// If <val> is undef or poison, ‘freeze’ returns an arbitrary, but fixed value of type `ty`
 /// Otherwise, this instruction is a no-op and returns the input <val>
 /// For now, we assume <val> is never a poison or undef.
-void SVFIRBuilder::visitFreezeInst(FreezeInst &inst)
+void PAGBuilder::visitFreezeInst(FreezeInst &inst)
 {
     NodeID dst = getValueNode(&inst);
     for (u32_t i = 0; i < inst.getNumOperands(); i++)
@@ -1506,7 +2006,7 @@ void SVFIRBuilder::visitFreezeInst(FreezeInst &inst)
 /*!
  * Add the constraints for a direct, non-external call.
  */
-void SVFIRBuilder::handleDirectCall(CallBase* cs, const Function *F)
+void PAGBuilder::handleDirectCall(CallBase* cs, const Function *F)
 {
 
     assert(F);
@@ -1601,7 +2101,7 @@ void SVFIRBuilder::handleDirectCall(CallBase* cs, const Function *F)
 
     The base value for %0 is still %0
  */
-const Value* SVFIRBuilder::getBaseValueForExtArg(const Value* V)
+const Value* PAGBuilder::getBaseValueForExtArg(const Value* V)
 {
     const Value*  value = stripAllCasts(V);
     assert(value && "null ptr?");
@@ -1727,7 +2227,7 @@ const Value* SVFIRBuilder::getBaseValueForExtArg(const Value* V)
 /*!
  * Indirect call is resolved on-the-fly during pointer analysis
  */
-void SVFIRBuilder::handleIndCall(CallBase* cs)
+void PAGBuilder::handleIndCall(CallBase* cs)
 {
     const CallICFGNode* cbn = llvmModuleSet()->getCallICFGNode(cs);
     NodeID indFunPtrId = llvmModuleSet()->getValueNode(cs->getCalledOperand());
@@ -1735,7 +2235,7 @@ void SVFIRBuilder::handleIndCall(CallBase* cs)
     pag->addIndirectCallsites(cbn,indFunPtrId);
 }
 
-void SVFIRBuilder::updateCallGraph(CallGraph* callgraph)
+void PAGBuilder::updateCallGraph(CallGraph* callgraph)
 {
     CallGraph::CallEdgeMap::const_iterator iter = callgraph->getIndCallMap().begin();
     CallGraph::CallEdgeMap::const_iterator eiter = callgraph->getIndCallMap().end();
@@ -1762,17 +2262,17 @@ void SVFIRBuilder::updateCallGraph(CallGraph* callgraph)
         }
     }
 
-    // dump SVFIR
+    // dump PAG
     if (Options::PAGDotGraph())
-        pag->dump("svfir_final");
+        pag->dump("pag_final");
 }
 
 /*
  * TODO: more sanity checks might be needed here
  */
-void SVFIRBuilder::sanityCheck()
+void PAGBuilder::sanityCheck()
 {
-    for (SVFIR::iterator nIter = pag->begin(); nIter != pag->end(); ++nIter)
+    for (PAG::iterator nIter = pag->begin(); nIter != pag->end(); ++nIter)
     {
         (void) pag->getGNode(nIter->first);
         //TODO::
@@ -1796,7 +2296,7 @@ void SVFIRBuilder::sanityCheck()
  * Add a temp field value node according to base value and offset
  * this node is after the initial node method, it is out of scope of symInfo table
  */
-NodeID SVFIRBuilder::getGepValVar(const Value* val, const AccessPath& ap, const SVFType* elementType)
+NodeID PAGBuilder::getGepValVar(const Value* val, const AccessPath& ap, const SVFType* elementType)
 {
     NodeID base = getValueNode(val);
     NodeID gepval = pag->getGepValVar(llvmModuleSet()->getValueNode(curVal), base, ap);
@@ -1805,8 +2305,8 @@ NodeID SVFIRBuilder::getGepValVar(const Value* val, const AccessPath& ap, const 
         assert(((int) UINT_MAX)==-1 && "maximum limit of unsigned int is not -1?");
         /*
          * getGepValVar can only be called from two places:
-         * 1. SVFIRBuilder::addComplexConsForExt to handle external calls
-         * 2. SVFIRBuilder::getGlobalVarField to initialize global variable
+         * 1. PAGBuilder::addComplexConsForExt to handle external calls
+         * 2. PAGBuilder::getGlobalVarField to initialize global variable
          * so curVal can only be
          * 1. Instruction
          * 2. GlobalVariable
@@ -1844,7 +2344,7 @@ NodeID SVFIRBuilder::getGepValVar(const Value* val, const AccessPath& ap, const 
         return gepval;
 }
 
-NodeID SVFIRBuilder::getDirectAccessFieldZeroValVar(const Value* ptr, const Type* accessTy)
+NodeID PAGBuilder::getDirectAccessFieldZeroValVar(const Value* ptr, const Type* accessTy)
 {
     if (!Options::ModelArrays() || SVFUtil::isa<llvm::GEPOperator>(ptr))
         return 0;
@@ -1864,19 +2364,19 @@ NodeID SVFIRBuilder::getDirectAccessFieldZeroValVar(const Value* ptr, const Type
 /*
  * curVal   <-------->  PAGEdge
  * Instruction          Any Edge
- * Argument             CopyEdge  (SVFIR::addFormalParamBlackHoleAddrEdge)
- * ConstantExpr         CopyEdge  (Int2PtrConstantExpr   CastConstantExpr  SVFIRBuilder::processCE)
- *                      GepEdge   (GepConstantExpr   SVFIRBuilder::processCE)
- * ConstantPointerNull  CopyEdge  (3-->2 NullPtr-->BlkPtr SVFIR::addNullPtrNode)
- *  				    AddrEdge  (0-->2 BlkObj-->BlkPtr SVFIR::addNullPtrNode)
- * GlobalVariable       AddrEdge  (SVFIRBuilder::visitGlobal)
- *                      GepEdge   (SVFIRBuilder::getGlobalVarField)
- * Function             AddrEdge  (SVFIRBuilder::visitGlobal)
- * Constant             StoreEdge (SVFIRBuilder::InitialGlobal)
+ * Argument             CopyEdge  (PAG::addFormalParamBlackHoleAddrEdge)
+ * ConstantExpr         CopyEdge  (Int2PtrConstantExpr   CastConstantExpr  PAGBuilder::processCE)
+ *                      GepEdge   (GepConstantExpr   PAGBuilder::processCE)
+ * ConstantPointerNull  CopyEdge  (3-->2 NullPtr-->BlkPtr PAG::addNullPtrNode)
+ *  				    AddrEdge  (0-->2 BlkObj-->BlkPtr PAG::addNullPtrNode)
+ * GlobalVariable       AddrEdge  (PAGBuilder::visitGlobal)
+ *                      GepEdge   (PAGBuilder::getGlobalVarField)
+ * Function             AddrEdge  (PAGBuilder::visitGlobal)
+ * Constant             StoreEdge (PAGBuilder::InitialGlobal)
  */
-void SVFIRBuilder::setCurrentBBAndValueForPAGEdge(PAGEdge* edge)
+void PAGBuilder::setCurrentBBAndValueForPAGEdge(PAGEdge* edge)
 {
-    if (SVFIR::pagReadFromTXT())
+    if (PAG::pagReadFromTXT())
         return;
 
     assert(curVal && "current Val is nullptr?");
@@ -1901,8 +2401,10 @@ void SVFIRBuilder::setCurrentBBAndValueForPAGEdge(PAGEdge* edge)
         if (!(SVFUtil::isa<GepStmt>(edge) && SVFUtil::isa<GepValVar>(edge->getDstNode())))
             assert(curBB && "instruction does not have a basic block??");
 
-        /// We will have one unique function exit ICFGNode for all returns
-        if(SVFUtil::isa<ReturnInst>(curInst))
+        /// Only the return-value Phi merges at the shared function exit.
+        /// Aggregate field stores, fallback addresses and a snapshot load before
+        /// an immediate return belong to the individual return instruction.
+        if(SVFUtil::isa<ReturnInst>(curInst) && SVFUtil::isa<PhiStmt>(edge))
         {
             icfgNode = pag->getICFG()->getFunExitICFGNode(llvmMS->getFunObjVar(curInst->getFunction()));
         }
@@ -1972,7 +2474,7 @@ void SVFIRBuilder::setCurrentBBAndValueForPAGEdge(PAGEdge* edge)
  * Otherwise return the node id itself
  * s32_t offset : gep offset
  */
-AccessPath SVFIRBuilder::getAccessPathFromBaseNode(NodeID nodeId)
+AccessPath PAGBuilder::getAccessPathFromBaseNode(NodeID nodeId)
 {
     SVFVar* node  = pag->getGNode(nodeId);
     SVFStmt::SVFStmtSetTy& geps = node->getIncomingEdges(SVFStmt::Gep);
